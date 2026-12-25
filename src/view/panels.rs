@@ -334,8 +334,20 @@ impl Shell {
                 div().pt_1().text_color(theme.danger).child(trf!("Terakhir gagal: {}", "Last failure: {}", reason(err)))
             }))
             .children(message.map(|text| {
-                div().child(label(tr!("Perintah", "Instructions"))).child(
+                let title = if job.is_trigger() { tr!("Pesan terakhir", "Last message") } else { tr!("Perintah", "Instructions") };
+                div().child(label(title)).child(
                     div().id("job-message").max_h(px(180.)).overflow_y_scroll().line_height(relative(1.5)).child(text.to_string()),
+                )
+            }))
+            .children(job.payload.command.clone().filter(|_| job.is_trigger()).map(|command| {
+                let copied = command.clone();
+                div().child(label(tr!("Perintah untuk menjalankan", "Command to run it"))).child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().font_family(theme.mono_font_family.clone()).text_xs().line_height(relative(1.5)).child(command))
+                        .child(Button::new("job-command-copy").small().label(tr!("Salin", "Copy")).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())))),
                 )
             }))
             .children(job.schedule.tz.as_ref().filter(|_| job.schedule.kind == "cron").map(|tz| {

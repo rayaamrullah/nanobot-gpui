@@ -63,8 +63,9 @@ pub struct MenuItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reference {
     Session { id: String, name: String, key: String, title: String },
-    CliApp { name: String, display_name: String },
-    McpPreset { name: String, display_name: String },
+    /// Baris siap kirim. Tanpa `entry_point`, agent tidak tahu program mana yang dipakai.
+    CliApp(Value),
+    McpPreset(Value),
 }
 
 /// The structured fields a message carries for the `@names` in its text.
@@ -93,12 +94,8 @@ pub fn references(text: &str, items: &[MenuItem]) -> References {
             Some(Reference::Session { id, name, key, title }) => found
                 .session_mentions
                 .push(json!({"id": id, "name": name, "session_key": key, "title": title})),
-            Some(Reference::CliApp { name, display_name }) => {
-                found.cli_apps.push(json!({"name": name, "display_name": display_name}))
-            }
-            Some(Reference::McpPreset { name, display_name }) => {
-                found.mcp_presets.push(json!({"name": name, "display_name": display_name}))
-            }
+            Some(Reference::CliApp(row)) => found.cli_apps.push(row.clone()),
+            Some(Reference::McpPreset(row)) => found.mcp_presets.push(row.clone()),
             None => {}
         }
     }
@@ -182,6 +179,12 @@ struct CliAppList {
 struct RawApp {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    entry_point: Option<String>,
+    #[serde(default)]
+    transport: Option<String>,
     #[serde(default)]
     display_name: String,
     #[serde(default)]
@@ -409,16 +412,21 @@ fn apps_from(apps: Vec<RawApp>, kind_label: &str) -> Vec<MenuItem> {
             } else {
                 format!("{kind_label} — {description}")
             };
-            let display_name = label.clone();
+            let mut row = json!({"name": name, "display_name": label});
+            for (key, value) in [("category", raw.category), ("entry_point", raw.entry_point), ("transport", raw.transport)] {
+                if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                    row[key] = value.into();
+                }
+            }
             Some(MenuItem {
                 kind: MenuKind::Mention,
                 label,
                 detail,
                 insert: format!("@{name}"),
                 refers: Some(if kind_label == MCP {
-                    Reference::McpPreset { name, display_name }
+                    Reference::McpPreset(row)
                 } else {
-                    Reference::CliApp { name, display_name }
+                    Reference::CliApp(row)
                 }),
             })
         })
@@ -626,13 +634,14 @@ mod tests {
     #[test]
     fn keeps_only_installed_apps() {
         let raw = r#"{"apps":[
-            {"name":"blender","display_name":"Blender","description":"3D","installed":true},
+            {"name":"blender","display_name":"Blender","description":"3D","installed":true,"entry_point":"cli-blender","transport":null},
             {"name":"gimp","display_name":"GIMP","description":"paint","installed":false}
         ]}"#;
         let list: CliAppList = serde_json::from_str(raw).unwrap();
         let items = apps_from(list.apps, "CLI app");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].insert, "@blender");
+        assert_eq!(references("@blender buka", &items).cli_apps, [json!({"name": "blender", "display_name": "Blender", "entry_point": "cli-blender"})]);
     }
 
     #[tokio::test]

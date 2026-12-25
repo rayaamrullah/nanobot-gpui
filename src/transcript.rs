@@ -306,7 +306,7 @@ impl Transcript {
                     Some("failed") | Some("error") => {
                         let message = failure_message.as_deref().map(str::trim).unwrap_or("");
                         self.push_notice(if message.is_empty() {
-                            tr!("Giliran ini gagal. Kirim ulang pesannya untuk mencoba lagi.", "This turn failed. Send the message again to retry.")
+                            tr!("Giliran ini gagal.", "This turn failed.")
                         } else {
                             message
                         });

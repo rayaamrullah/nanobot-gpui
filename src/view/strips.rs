@@ -15,13 +15,25 @@ pub(super) enum Temporary {
     Over,
 }
 
+/// Isi `message` dari galat yang ditulis sebagai dict Python atau JSON,
+/// misalnya `Error: {'message': 'Rate limit reached', ...}`.
+fn plain(detail: &str) -> &str {
+    let inner = || {
+        let rest = detail.split_once("'message':").or_else(|| detail.split_once("\"message\":"))?.1.trim_start();
+        let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let text = rest[1..].split(quote).next()?.trim();
+        (!text.is_empty() && !text.ends_with('\\')).then_some(text)
+    };
+    inner().unwrap_or(detail)
+}
+
 /// Apa yang perlu diketahui dan boleh dilakukan pengguna.
 pub(super) fn recovery_note(state: &Recovery) -> Option<(String, bool)> {
     let resume = state.can_continue != Some(false);
     let text = match state.status.as_str() {
         "failed" => tr!("Tugas yang terputus gagal dilanjutkan.", "The interrupted task could not be resumed.").to_string(),
         "awaiting_user" if state.reason.as_deref() == Some("model_request_failed") => {
-            let detail = state.failure_detail.as_deref().map(str::trim).filter(|d| !d.is_empty());
+            let detail = state.failure_detail.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(plain);
             let mut text = detail.map_or_else(|| tr!("Model gagal menjawab.", "The model failed to answer.").to_string(), |d| trf!("Model gagal menjawab: {d}", "The model failed to answer: {d}"));
             if state.reply_preserved {
                 text.push_str(tr!(" Jawaban yang sempat ditulis tetap tersimpan.", " What it had written so far is kept."));
@@ -207,7 +219,15 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::recovery_note;
+    use super::{plain, recovery_note};
+
+    #[test]
+    fn model_errors_show_only_their_message() {
+        assert_eq!(plain("Error: {'message': 'Rate limit reached', 'type': 'x'}"), "Rate limit reached");
+        assert_eq!(plain(r#"Error: {"error": {"message": "can't reach it"}}"#), "can't reach it");
+        assert_eq!(plain("Error: {'message': None}"), "Error: {'message': None}");
+        assert_eq!(plain("Connection dropped"), "Connection dropped");
+    }
     use crate::protocol::Recovery;
 
     #[test]

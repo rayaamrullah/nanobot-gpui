@@ -47,6 +47,9 @@ pub struct Schedule {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Payload {
+    /// Perintah lengkap untuk menjalankan pemicu dari luar.
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
 }
