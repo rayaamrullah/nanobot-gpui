@@ -37,9 +37,11 @@ mod aside;
 mod bulk;
 mod calendar;
 mod extras;
+mod folder;
 mod host;
 mod panels;
 mod shelf;
+mod status;
 mod strips;
 use host::{Release, Servers, Voice};
 use strips::Temporary;
@@ -76,6 +78,7 @@ enum Dialog {
     Host { off: bool },
     Release(Release),
     Servers(Servers),
+    Folder(folder::Folders),
 }
 
 pub struct Shell {
@@ -98,6 +101,9 @@ pub struct Shell {
     goal: Option<Goal>,
     goal_open: bool,
     recovery: Option<Recovery>,
+    status: status::Status,
+    /// Topik yang mendapat balasan selagi tidak dibuka.
+    fresh: std::collections::HashSet<String>,
     aside: Option<aside::Aside>,
     /// Kunci topik yang dicentang; `None` berarti tidak sedang memilih.
     chosen: Option<Vec<String>>,
@@ -310,6 +316,8 @@ impl Shell {
             goal: None,
             goal_open: false,
             recovery: None,
+            status: Default::default(),
+            fresh: Default::default(),
             aside: None,
             chosen: None,
             jobs: JobsPage::default(),
@@ -357,6 +365,7 @@ impl Shell {
                 if self.temporary == Temporary::Live {
                     self.temporary = Temporary::Over;
                 }
+                self.status = Default::default();
                 self.reloading = false;
                 self.opening = false;
                 self.working = false;
@@ -474,6 +483,9 @@ impl Shell {
             UiEvent::Servers(result) => self.on_servers(result),
             UiEvent::JoinFailed(message) => self.on_join_failed(&message),
             UiEvent::Switched => self.on_switched(window, cx),
+            UiEvent::Places(places) => self.on_places(places),
+            UiEvent::Listing { asked, result } => self.on_listing(&asked, result, window, cx),
+            UiEvent::Folder(result) => self.on_folder(result, window, cx),
             UiEvent::Inbound(event) => {
                 let ended = match &event {
                     InboundEvent::TurnEnd { chat_id, outcome, .. } => Some((chat_id.clone(), outcome.clone())),
@@ -607,13 +619,33 @@ impl Shell {
             | InboundEvent::Attached { chat_id, .. }
             | InboundEvent::GoalState { chat_id, .. }
             | InboundEvent::RecoveryState { chat_id, .. }
+            | InboundEvent::RetryStatus { chat_id, .. }
+            | InboundEvent::TurnModelUpdated { chat_id, .. }
+            | InboundEvent::GoalStatus { chat_id, .. }
+            | InboundEvent::ContextCompaction { chat_id, .. }
             | InboundEvent::TurnEnd { chat_id, .. } => Some(chat_id.as_str()),
             _ => None,
         };
+        let running = match &event {
+            InboundEvent::GoalStatus { chat_id, status } => Some((chat_id, status == "running")),
+            InboundEvent::TurnEnd { chat_id, .. } => Some((chat_id, false)),
+            _ => None,
+        };
+        if let Some((chat_id, on)) = running {
+            if let Some(session) = self.sessions.iter_mut().find(|s| s.chat_id == *chat_id && s.running != on) {
+                session.running = on;
+                self.rebuild_rows(cx);
+            }
+        }
         // Gateway mengirim event semua chat yang pernah dibuka koneksi ini.
-        if chat.is_some_and(|c| !c.is_empty() && Some(c) != self.current.as_deref()) {
+        if let Some(chat) = chat.filter(|c| !c.is_empty() && Some(*c) != self.current.as_deref()) {
+            if matches!(&event, InboundEvent::SessionUpdated { scope: Some(scope), .. } if scope == "thread") && !self.beside(chat, cx) {
+                self.fresh.insert(chat.to_string());
+                self.rebuild_rows(cx);
+            }
             return;
         }
+        self.status.apply(&event, std::time::Instant::now());
         match &event {
             InboundEvent::MessageAccepted { .. } => self.working = true,
             InboundEvent::HistoryInvalidated { .. } => {
@@ -744,7 +776,7 @@ impl Shell {
             self.stop_edit(window, cx);
             self.quote = None;
             self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
-            self.current = Some(chat_id.clone());
+            self.arrive(Some(chat_id.clone()), cx);
             self.effort = None;
             self.marked = None;
             self.drop_thumbs(window, cx);
@@ -777,7 +809,7 @@ impl Shell {
         self.stop_edit(window, cx);
         self.thread = None;
         self.quote = None;
-        self.current = Some(chat_id.clone());
+        self.arrive(Some(chat_id.clone()), cx);
         self.marked = None;
         self.drop_thumbs(window, cx);
         self.older = None;
@@ -809,7 +841,7 @@ impl Shell {
         self.thread = None;
         self.quote = None;
         self.reloading = false;
-        self.current = None;
+        self.arrive(None, cx);
         self.effort = None;
         self.marked = None;
         self.drop_thumbs(window, cx);
@@ -1206,6 +1238,10 @@ impl Shell {
             Some(Dialog::Host { off: false }) => self.cmd(Cmd::Restart(self.current.clone().filter(|c| !c.starts_with("channel.")))),
             Some(Dialog::Release(Release::New { .. })) => self.open_webui(cx),
             Some(Dialog::Release(_) | Dialog::Servers(_)) => {}
+            Some(Dialog::Folder(_)) => {
+                self.use_folder(cx);
+                return;
+            }
             Some(Dialog::EditJob(_)) => {
                 self.save_job(cx);
                 return;
@@ -1289,6 +1325,54 @@ impl Shell {
         }
     }
 
+    /// Masuk kelompok "Aktif". Topik yang sedang dibuka tidak dipindah saat
+    /// pesannya dikirim, supaya daftarnya tidak meloncat.
+    fn lively(&self, s: &SessionSummary) -> bool {
+        self.fresh.contains(&s.chat_id) || s.running && self.current.as_ref() != Some(&s.chat_id)
+    }
+
+    /// Topik ini sedang terbuka di panel kedua.
+    fn beside(&self, chat_id: &str, cx: &App) -> bool {
+        self.split.as_ref().is_some_and(|p| p.read(cx).current.as_deref() == Some(chat_id))
+    }
+
+    /// Topik yang dibuka sudah dibaca, tetapi tetap di tempatnya sampai
+    /// ditinggalkan supaya daftarnya tidak bergeser saat diklik.
+    fn arrive(&mut self, chat_id: Option<String>, cx: &App) {
+        if chat_id != self.current {
+            if let Some(old) = &self.current {
+                self.fresh.remove(old);
+            }
+            if let Some(new) = self.sessions.iter().find(|s| s.running && Some(&s.chat_id) == chat_id.as_ref()) {
+                self.fresh.insert(new.chat_id.clone());
+            }
+        }
+        self.current = chat_id;
+        self.rebuild_rows(cx);
+    }
+
+    /// Titik untuk balasan baru, lingkaran jari-jari untuk agent yang masih bekerja.
+    fn render_activity(&self, session: &SessionSummary, cx: &Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let open = self.current.as_ref() == Some(&session.chat_id);
+        let (mark, tip) = if session.running {
+            (Icon::from(IconName::Loader).size_3p5().text_color(theme.primary).into_any_element(), tr!("Agent sedang bekerja", "The agent is working"))
+        } else if !open && self.fresh.contains(&session.chat_id) {
+            (div().size(px(7.)).rounded_full().bg(theme.primary).into_any_element(), tr!("Ada balasan baru", "New reply"))
+        } else {
+            return None;
+        };
+        Some(
+            div()
+                .id("activity")
+                .flex_none()
+                .pl_2()
+                .child(mark)
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .into_any_element(),
+        )
+    }
+
     fn rebuild_rows(&mut self, cx: &App) {
         let today = chrono::Local::now().date_naive();
         let by_project = crate::prefs::get(cx).by_project;
@@ -1298,13 +1382,17 @@ impl Shell {
             Some((_, rows)) => rows.push(index),
             None => groups.push((name, vec![index])),
         };
+        let active: Vec<bool> = self.sessions.iter().map(|s| self.lively(s)).collect();
+        for (i, _) in active.iter().enumerate().filter(|(_, on)| **on) {
+            push(tr!("Aktif", "Active").into(), i);
+        }
         for (i, s) in self.sessions.iter().enumerate() {
-            if self.pinned.contains(&s.key) {
+            if self.pinned.contains(&s.key) && !active[i] {
                 push(tr!("Disematkan", "Pinned").into(), i);
             }
         }
         for (i, s) in self.sessions.iter().enumerate() {
-            if self.pinned.contains(&s.key) {
+            if self.pinned.contains(&s.key) || active[i] {
                 continue;
             }
             let name = if !by_project {
@@ -1380,6 +1468,7 @@ impl Shell {
                                     this.open(chat.clone(), window, cx);
                                 }
                             }))
+                            .children(self.render_activity(session, cx))
                             .when(scheduled, |d| {
                                 d.child(
                                     div()
@@ -1995,17 +2084,30 @@ impl Shell {
                     scope.project_path.clone()
                 })
                 .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-                    for choice in &choices {
+                    let row = |choice: &Choice| {
                         let (shell, choice, on) = (shell.clone(), choice.clone(), choice.path.eq_ignore_ascii_case(&path));
-                        menu = menu.item(PopupMenuItem::new(choice.name.clone()).checked(on).on_click(move |_, _, cx| {
+                        PopupMenuItem::new(choice.name.clone()).checked(on).on_click(move |_, _, cx| {
                             let _ = shell.update(cx, |this, cx| {
-                                this.draft_scope.project_path = choice.path.clone();
-                                this.draft_scope.project_name = choice.name.clone();
-                                this.draft_changed = true;
+                                this.pick_project(choice.clone());
                                 cx.notify();
                             });
-                        }));
+                        })
+                    };
+                    let (favorites, others): (Vec<_>, Vec<_>) = choices.iter().partition(|c| c.favorite);
+                    if !favorites.is_empty() {
+                        menu = menu.label(tr!("Favorit", "Favorites"));
+                        menu = favorites.into_iter().fold(menu, |menu, c| menu.item(row(c)));
+                        if !others.is_empty() {
+                            menu = menu.separator();
+                        }
                     }
+                    menu = others.into_iter().fold(menu, |menu, c| menu.item(row(c)));
+                    let shell = shell.clone();
+                    menu = menu.separator().item(PopupMenuItem::new(tr!("Pilih folder lain", "Choose another folder")).icon(Icon::from(IconName::Folder)).on_click(
+                        move |_, window, cx| {
+                            let _ = shell.update(cx, |this, cx| this.ask_folder(window, cx));
+                        },
+                    ));
                     menu
                 })
         };
@@ -2460,6 +2562,7 @@ impl Shell {
             Dialog::EditJob(form) => self.render_job_form(form, cx),
             Dialog::Release(release) => self.render_release(release, cx),
             Dialog::Servers(page) => self.render_servers(page, cx),
+            Dialog::Folder(page) => self.render_folders(page, cx),
             Dialog::Host { off } => {
                 let place = crate::remote::active().map_or_else(|| tr!("komputer ini", "this computer").to_string(), |r| format!("\"{}\"", r.name));
                 div()
@@ -2503,6 +2606,10 @@ impl Shell {
                 })),
         };
         let confirm = match dialog {
+            Dialog::Folder(page) => Button::new("dialog-ok")
+                .primary()
+                .label(tr!("Pakai folder ini", "Use this folder"))
+                .disabled(!page.ready()),
             Dialog::Host { off: true } => Button::new("dialog-ok").danger().label(tr!("Matikan", "Shut down")),
             Dialog::Host { off: false } => Button::new("dialog-ok").primary().label(tr!("Mulai ulang", "Restart")),
             Dialog::Release(Release::New { .. }) => Button::new("dialog-ok").primary().label(tr!("Buka WebUI", "Open WebUI")),
@@ -2530,7 +2637,7 @@ impl Shell {
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(if matches!(dialog, Dialog::EditJob(_)) { 64. } else { 140. }))
+                .pt(px(if matches!(dialog, Dialog::EditJob(_) | Dialog::Folder(_)) { 64. } else { 140. }))
                 .on_click(cx.listener(|this, _, window, cx| {
                     // Klik di luar tidak boleh membuang isian.
                     if !matches!(this.dialog, Some(Dialog::EditJob(_))) {
@@ -2541,7 +2648,7 @@ impl Shell {
                     div()
                         .id("dialog")
                         .track_focus(&self.dialog_focus)
-                        .w(px(if matches!(dialog, Dialog::EditJob(_)) { 520. } else { 420. }))
+                        .w(px(if matches!(dialog, Dialog::EditJob(_) | Dialog::Folder(_)) { 520. } else { 420. }))
                         .max_w(relative(0.92))
                         .p_5()
                         .rounded(theme.radius_lg)
@@ -2769,16 +2876,7 @@ impl Render for Shell {
                                     } else {
                                         self.render_body(cx)
                                     })
-                                    .when(waiting, |d| {
-                                        d.child(
-                                            div().w_full().flex().justify_center().pb_2().child(
-                                                div().w_full().max_w(look::COLUMN).px_6().flex().items_center().gap_2()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(Spinner::new().small().color(theme.primary))
-                                                    .child(tr!("Memikirkan jawaban", "Thinking about the answer")),
-                                            ),
-                                        )
-                                    })
+                                    .children(self.render_status(waiting, cx))
                                     .when(!self.on_page(), |d| d.child(self.render_composer(cx))),
                             )
                             .when(!self.on_page(), |d| d.children(self.render_aside(floating, cx)))

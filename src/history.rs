@@ -43,6 +43,9 @@ pub struct SessionSummary {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub archived: bool,
+    /// Agent sedang mengerjakan giliran di topik ini.
+    #[serde(default)]
+    pub running: bool,
     /// Who started the session. Absent for sessions created outside a chat app.
     #[serde(default)]
     pub handle: Option<Handle>,
@@ -99,6 +102,8 @@ struct RawSession {
     updated_at: Option<String>,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    run_started_at: Option<f64>,
     #[serde(default)]
     handle: Option<Handle>,
     /// Present on every row this gateway sends; absent only for sessions stored
@@ -243,6 +248,7 @@ pub async fn list_sessions(api_url: &str, api_token: &str) -> Result<Vec<Session
                 title,
                 updated_at: raw.updated_at,
                 archived: raw.archived,
+                running: raw.run_started_at.is_some(),
                 handle: raw.handle.filter(|h| !h.name.trim().is_empty()),
                 workspace_scope: raw.workspace_scope,
                 model_preset: raw.model_preset,

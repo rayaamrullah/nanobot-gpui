@@ -216,6 +216,7 @@ impl Shell {
         self.new_topic(&NewTopic, window, cx);
         self.queues.clear();
         self.awaiting.clear();
+        self.fresh.clear();
         self.sessions.clear();
         self.shelf.clear();
         self.pinned.clear();

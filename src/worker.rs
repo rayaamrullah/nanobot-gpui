@@ -17,7 +17,7 @@ use crate::mutate::DEFAULT_TIMEOUT;
 use crate::menus::{self, MenuData, References};
 use crate::protocol::{ContextFile, InboundEvent, Media, OutboundEvent, SubagentTask, WorkspaceScope};
 use crate::session_ops::{self, OwnedJob, SessionOps};
-use crate::workspace::{self, Choice};
+use crate::workspace::{self, Choice, Listing};
 use crate::remote::{self, Server};
 use crate::settings;
 
@@ -94,6 +94,12 @@ pub enum Cmd {
     Join(String),
     /// Kembali ke gateway di komputer ini.
     Local,
+    /// Titik awal untuk memilih folder.
+    Places,
+    /// Isi folder ini, atau folder yang cocok kalau alamatnya baru sebagian.
+    Browse(String),
+    UseFolder(String),
+    Favorite(String, bool),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -148,6 +154,9 @@ pub enum UiEvent {
     Servers(Result<Vec<Server>, String>),
     JoinFailed(String),
     Switched,
+    Places(Vec<Choice>),
+    Listing { asked: String, result: Result<Listing, String> },
+    Folder(Result<Choice, String>),
 }
 
 #[derive(Debug)]
@@ -815,6 +824,36 @@ async fn handle(
             api.sessions(ui).await;
         }
         Cmd::Sessions => api.sessions(ui).await,
+        Cmd::Places => {
+            if let Ok(value) = api.json("/api/workspaces?locations=1").await {
+                let _ = ui.send(UiEvent::Places(workspace::places_from_json(&value)));
+            }
+        }
+        Cmd::Browse(asked) => {
+            let url = format!("{}/api/workspaces/directories", api.base.trim_end_matches('/'));
+            let request = api.http.get(url).query(&[("path", asked.as_str()), ("partial", "1")]).bearer_auth(&api.token);
+            let ui = ui.clone();
+            // Drive jaringan yang mati bisa lama menjawab; yang lain tidak ikut menunggu.
+            tokio::spawn(async move {
+                let result = async { request.send().await?.error_for_status()?.json::<Listing>().await }.await;
+                let _ = ui.send(UiEvent::Listing { asked, result: result.map_err(|err| folder_error(err.status().map(|s| s.as_u16()), &err.to_string())) });
+            });
+        }
+        Cmd::UseFolder(path) => {
+            let result = link.request("workspace.resolve_project", serde_json::json!({ "path": path }), DEFAULT_TIMEOUT).await;
+            let picked = result.map_err(|err| folder_error(None, &format!("{err:#}"))).map(|value| {
+                let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+                Choice { name: text("name"), path: Some(text("path")).filter(|p| !p.is_empty()).unwrap_or(path), favorite: false }
+            });
+            let _ = ui.send(UiEvent::Folder(picked));
+            api.projects(ui).await;
+        }
+        Cmd::Favorite(path, pinned) => {
+            let payload = serde_json::json!({ "path": path, "pinned": pinned });
+            let result = link.request("workspace.favorite", payload, DEFAULT_TIMEOUT).await;
+            api.projects(ui).await;
+            result.map_err(|err| anyhow!(trf!("Favorit gagal disimpan: {err:#}", "The favorite could not be saved: {err:#}")))?;
+        }
         Cmd::Edit { chat_id, source, text } => {
             *turn += 1;
             let payload = serde_json::json!({
@@ -964,6 +1003,17 @@ fn context_files(thread: &Value) -> Vec<ContextFile> {
         (b.state == "loaded").cmp(&(a.state == "loaded")).then(b.tokens.cmp(&a.tokens)).then_with(|| a.name.cmp(&b.name))
     });
     files
+}
+
+fn folder_error(status: Option<u16>, err: &str) -> String {
+    let is = |code: u16| status == Some(code) || err.contains(&format!("(status {code})"));
+    if is(403) {
+        tr!("Folder ini tidak boleh dibuka oleh nanobot.", "nanobot is not allowed to open this folder.").into()
+    } else if is(400) || is(404) {
+        tr!("Foldernya tidak ditemukan atau tidak bisa dibuka.", "The folder was not found or could not be opened.").into()
+    } else {
+        trf!("Folder gagal dimuat: {err}", "The folder could not be loaded: {err}")
+    }
 }
 
 fn preview_error(err: &str) -> String {

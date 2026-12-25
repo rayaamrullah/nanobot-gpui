@@ -108,6 +108,11 @@ impl Shell {
         if count % 3 == 0 {
             self.refresh_thread();
         }
+        // Gateway tidak mengabari saat agent mulai bekerja di topik yang belum
+        // pernah dibuka di sini, misalnya karena jadwal atau dari WebUI.
+        if count % 20 == 0 && self.owner.is_none() {
+            self.cmd(Cmd::Sessions);
+        }
         if self.jobs.open {
             let pending = self.jobs.jobs.iter().any(|j| j.state.pending);
             if count % if pending { 3 } else { 20 } == 0 {
@@ -116,7 +121,7 @@ impl Shell {
         } else if count % 300 == 0 && self.owner.is_none() {
             // Supaya jadwal yang gagal ketahuan juga saat halamannya tertutup.
             self.cmd(Cmd::Jobs);
-        } else if self.tasks.active() > 0 {
+        } else if self.tasks.active() > 0 || self.status.counting() {
             cx.notify();
         }
     }

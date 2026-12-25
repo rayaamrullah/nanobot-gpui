@@ -34,6 +34,48 @@ use serde_json::{json, Value};
 pub struct Choice {
     pub name: String,
     pub path: String,
+    pub favorite: bool,
+}
+
+/// Isi satu folder menurut gateway.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct Listing {
+    pub path: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<Entry>,
+    /// Alamat yang diminta belum lengkap; isinya folder yang namanya cocok.
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+}
+
+/// Titik awal menjelajah: folder pengguna, desktop, lalu tiap drive.
+pub fn places_from_json(payload: &Value) -> Vec<Choice> {
+    let Some(at) = payload.get("locations") else { return Vec::new() };
+    let place = |name: String, path: &str| Choice { name, path: path.to_string(), favorite: false };
+    let mut out = Vec::new();
+    if let Some(path) = at.get("home").and_then(Value::as_str) {
+        out.push(place(Choice::label_for(path, None), path));
+    }
+    if let Some(path) = at.get("desktop").and_then(Value::as_str) {
+        out.push(place("Desktop".into(), path));
+    }
+    for drive in at.get("drives").and_then(Value::as_array).into_iter().flatten() {
+        let Some(path) = drive.get("path").and_then(Value::as_str) else { continue };
+        let letter = path.trim_end_matches(['\\', '/']);
+        let name = drive.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
+        out.push(place(name.map_or_else(|| letter.to_string(), |n| format!("{n} ({letter})")), path));
+    }
+    out
 }
 
 impl Choice {
@@ -77,6 +119,7 @@ pub fn choices_from_json(payload: &Value) -> Vec<Choice> {
             out.push(Choice {
                 name: Choice::label_for(path, name),
                 path: path.to_string(),
+                favorite: key == "favorite_projects",
             });
         }
     }
@@ -88,6 +131,7 @@ pub fn choices_from_json(payload: &Value) -> Vec<Choice> {
                 Choice {
                     name: Choice::label_for(&current, None),
                     path: current,
+                    favorite: false,
                 },
             );
         }
@@ -164,6 +208,18 @@ mod tests {
                 {"name": "workspace again", "path": "c:\\users\\budi\\.nanobot\\WORKSPACE"}
             ]
         })
+    }
+
+    #[test]
+    fn places_name_each_drive() {
+        let places = places_from_json(&json!({"locations": {
+            "home": "C:\\Users\\Budi", "desktop": null,
+            "drives": [{"path": "C:\\", "name": "", "fixed": true}, {"path": "D:\\", "name": "Data", "fixed": true}]
+        }}));
+        let names: Vec<&str> = places.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Budi", "C:", "Data (D:)"]);
+        assert_eq!(places[2].path, "D:\\");
+        assert!(places_from_json(&json!({})).is_empty());
     }
 
     #[test]

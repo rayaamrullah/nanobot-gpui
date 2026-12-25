@@ -300,6 +300,49 @@ pub enum InboundEvent {
         #[serde(default)]
         workspace_scope: Option<WorkspaceScope>,
     },
+    /// Panggilan model gagal dan akan dicoba lagi. `state`: waiting, recovered,
+    /// cleared, atau exhausted.
+    RetryStatus {
+        #[serde(default)]
+        chat_id: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        attempt: i64,
+        #[serde(default)]
+        max_attempts: Option<i64>,
+        #[serde(default)]
+        error_kind: String,
+        #[serde(default)]
+        retry_after_s: Option<f64>,
+    },
+    /// Giliran mulai (`running`) atau selesai (`idle`); hanya untuk topik yang
+    /// pernah dibuka di koneksi ini.
+    GoalStatus {
+        #[serde(default)]
+        chat_id: String,
+        #[serde(default)]
+        status: String,
+    },
+    TurnModelUpdated {
+        #[serde(default)]
+        chat_id: String,
+        #[serde(default)]
+        model_name: String,
+        #[serde(default)]
+        fallback: bool,
+        #[serde(default)]
+        reauth_provider: Option<String>,
+    },
+    /// Percakapan lama diringkas. `phase`: started, succeeded, failed, cancelled.
+    ContextCompaction {
+        #[serde(default)]
+        chat_id: String,
+        #[serde(default)]
+        compaction_id: String,
+        #[serde(default)]
+        phase: String,
+    },
     /// Any event this client does not model yet (`model_request`,
     /// `runtime_model_updated`, `pairing_changed`, ...).
     #[serde(other)]

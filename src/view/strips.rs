@@ -53,6 +53,7 @@ impl Shell {
         self.goal = None;
         self.goal_open = false;
         self.recovery = None;
+        self.status = Default::default();
         self.aside = None;
     }
 
