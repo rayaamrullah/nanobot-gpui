@@ -98,6 +98,7 @@ impl Shell {
         self.jobs.open = true;
         self.thread = None;
         self.shelf_open = false;
+        self.library = None;
         self.error = None;
         self.cmd(Cmd::Jobs);
         cx.notify();

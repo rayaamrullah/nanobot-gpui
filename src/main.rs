@@ -16,6 +16,7 @@ mod gateway;
 #[allow(dead_code)]
 mod history;
 mod jobs;
+mod library;
 mod look;
 #[allow(dead_code)]
 mod menus;

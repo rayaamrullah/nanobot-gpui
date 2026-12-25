@@ -332,6 +332,7 @@ impl Shell {
         };
         self.jobs.open = false;
         self.shelf_open = false;
+        self.library = None;
         self.aside = None;
         pane.update(cx, |pane, cx| match chat_id {
             Some(chat) => pane.open(chat, window, cx),

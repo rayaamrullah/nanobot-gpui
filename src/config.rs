@@ -40,6 +40,23 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".nanobot").join("config.json"))
 }
 
+/// Folder kerja agent (`agents.defaults.workspace`), tempat memorinya disimpan.
+pub fn workspace() -> Result<PathBuf> {
+    let path = config_path()?;
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("cannot read nanobot config at {}", path.display()))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let set = parsed.pointer("/agents/defaults/workspace").and_then(|v| v.as_str()).map(str::trim).filter(|w| !w.is_empty());
+    let text = set.unwrap_or("~/.nanobot/workspace");
+    match text.strip_prefix('~') {
+        Some(rest) => {
+            let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))?;
+            Ok(PathBuf::from(home).join(rest.trim_start_matches(['/', '\\'])))
+        }
+        None => Ok(PathBuf::from(text)),
+    }
+}
+
 /// Returns `(base_url, token_issue_secret)`.
 pub fn load() -> Result<(String, String)> {
     let path = config_path()?;

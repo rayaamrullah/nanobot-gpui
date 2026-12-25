@@ -258,7 +258,7 @@ fn days() -> [&'static str; 7] {
     }
 }
 
-fn months() -> [&'static str; 12] {
+pub fn months() -> [&'static str; 12] {
     if crate::lang::english() {
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     } else {

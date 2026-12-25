@@ -11,6 +11,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::attach::{self, Attachment, Source};
 use crate::find::{self, Found};
+use crate::library;
 use crate::jobs::{self, Job};
 use crate::gateway::{self, Connection};
 use crate::history::{self, SessionSummary};
@@ -97,6 +98,12 @@ pub enum Cmd {
     /// Jawaban agent dari satu jalan.
     JobResult { id: String, at: i64, trigger: bool },
     StopTask { chat_id: String, task_id: String },
+    /// Berkas memori di workspace nanobot; hanya dibaca.
+    Memory,
+    Skills,
+    SkillText(String),
+    /// Pemakaian token 30 hari.
+    Usage,
     Transcribe { id: String, wav: Vec<u8>, ms: u64 },
     /// `chat_id` hanya alamat balasan; isinya tidak berubah.
     Restart(Option<String>),
@@ -162,6 +169,10 @@ pub enum UiEvent {
     Projects { choices: Vec<Choice>, path: String, access: String },
     Jobs(Result<Vec<Job>, String>),
     JobResult { id: String, at: i64, result: Result<String, String> },
+    Memory(Result<Vec<library::Doc>, String>),
+    Skills(Result<Vec<library::Skill>, String>),
+    SkillText { name: String, result: Result<String, String> },
+    Usage(Result<library::Usage, String>),
     Tasks { chat_id: String, tasks: Vec<SubagentTask> },
     Error(String),
     /// `Ok(None)` berarti yang terpasang sudah terbaru.
@@ -978,6 +989,26 @@ async fn handle(
             let _ = ui.send(UiEvent::Older { chat_id, before, page: page.ok() });
         }
         Cmd::Jobs => api.jobs(ui).await,
+        Cmd::Memory => {
+            let read = tokio::task::spawn_blocking(|| library::memory(&crate::config::workspace()?)).await;
+            let result = read.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = ui.send(UiEvent::Memory(result.map_err(|err| trf!("Folder workspace nanobot tidak bisa dibaca: {err:#}", "The nanobot workspace folder could not be read: {err:#}"))));
+        }
+        Cmd::Skills => {
+            let result = api.json("/api/webui/skills").await.map(|v| library::skills(&v));
+            let _ = ui.send(UiEvent::Skills(result.map_err(|err| trf!("Skill gagal dimuat: {err:#}", "Skills could not be loaded: {err:#}"))));
+        }
+        Cmd::SkillText(name) => {
+            let result = api.json(&format!("/api/webui/skills/{}", history::encode_segment(&name))).await;
+            let result = result
+                .map(|v| v.get("raw_markdown").and_then(Value::as_str).unwrap_or("").to_string())
+                .map_err(|err| trf!("Isi skill gagal dimuat: {err:#}", "The skill could not be loaded: {err:#}"));
+            let _ = ui.send(UiEvent::SkillText { name, result });
+        }
+        Cmd::Usage => {
+            let result = api.json("/api/settings/usage?details=true").await.and_then(|v| library::usage(&v));
+            let _ = ui.send(UiEvent::Usage(result.map_err(|err| trf!("Pemakaian token gagal dimuat: {err:#}", "Token usage could not be loaded: {err:#}"))));
+        }
         Cmd::Job { id, action } => {
             let payload = serde_json::json!({ "id": id });
             match link.request(&format!("automation.{action}"), payload, DEFAULT_TIMEOUT).await {

@@ -2,6 +2,7 @@
 //! jadwal, dan percakapan lengkap subagent.
 
 use super::*;
+use super::library::Room;
 use crate::jobs::{self, Kind};
 use crate::prefs::{self, Look, Prefs};
 use crate::worker::Page;
@@ -355,8 +356,21 @@ impl Shell {
                             })
                         }
                     };
+                    let page = {
+                        let shell = shell.clone();
+                        move |label: &str, room: Room, disabled: bool| {
+                            let shell = shell.clone();
+                            PopupMenuItem::new(label.to_string()).disabled(disabled).on_click(move |_, window, cx| {
+                                let _ = shell.update(cx, |this, cx| this.open_library(room, window, cx));
+                            })
+                        }
+                    };
                     let shell = shell.clone();
-                    menu.submenu(tr!("Tema", "Theme"), window, cx, move |menu, _, _| {
+                    menu.item(page("Memory", Room::Memory, false))
+                        .item(page("Skills", Room::Skills, offline))
+                        .item(page(tr!("Pemakaian token", "Token usage"), Room::Usage, offline))
+                        .separator()
+                        .submenu(tr!("Tema", "Theme"), window, cx, move |menu, _, _| {
                         menu.item(themes(tr!("Ikut Windows", "Match Windows"), theme == Look::System, |p, _| p.theme = Look::System, 0.))
                             .item(themes(tr!("Terang", "Light"), theme == Look::Light, |p, _| p.theme = Look::Light, 0.))
                             .item(themes(tr!("Gelap", "Dark"), theme == Look::Dark, |p, _| p.theme = Look::Dark, 0.))

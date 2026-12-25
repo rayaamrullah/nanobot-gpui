@@ -21,6 +21,7 @@ impl Shell {
         self.jobs.open = false;
         self.thread = None;
         self.shelf_open = true;
+        self.library = None;
         self.error = None;
         self.cmd(Cmd::Sessions);
         cx.notify();

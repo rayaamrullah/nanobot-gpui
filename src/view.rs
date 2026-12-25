@@ -39,6 +39,7 @@ mod calendar;
 mod extras;
 mod folder;
 mod host;
+mod library;
 mod moving;
 mod panels;
 mod shelf;
@@ -176,6 +177,7 @@ pub struct Shell {
     /// Topik yang diarsipkan, dan apakah daftarnya sedang dibuka.
     shelf: Vec<SessionSummary>,
     shelf_open: bool,
+    library: Option<library::Library>,
     editing: Option<shelf::Editing>,
     /// Topik yang gilirannya dimulai dari sini dan belum selesai.
     awaiting: std::collections::HashSet<String>,
@@ -330,6 +332,7 @@ impl Shell {
             error: None,
             shelf: Vec::new(),
             shelf_open: false,
+            library: None,
             editing: None,
             awaiting: Default::default(),
             command: false,
@@ -605,6 +608,10 @@ impl Shell {
                 }
                 self.on_jobs(result);
             },
+            UiEvent::Memory(result) => self.on_memory(result),
+            UiEvent::Skills(result) => self.on_skills(result),
+            UiEvent::Usage(result) => self.on_usage(result),
+            UiEvent::SkillText { name, result } => self.on_skill_text(&name, result, cx),
             UiEvent::JobResult { id, at, result } => self.on_job_result(id, at, result, cx),
             UiEvent::Tasks { chat_id, tasks } => {
                 if self.current.as_ref() == Some(&chat_id) {
@@ -795,6 +802,7 @@ impl Shell {
         self.close_search(window, cx);
         self.jobs.open = false;
         self.shelf_open = false;
+        self.library = None;
         self.thread = None;
         if self.current.as_deref() != Some(chat_id.as_str()) {
             self.leave_chat();
@@ -830,6 +838,7 @@ impl Shell {
         }
         self.jobs.open = false;
         self.shelf_open = false;
+        self.library = None;
         self.leave_chat();
         self.stop_edit(window, cx);
         self.thread = None;
@@ -860,6 +869,7 @@ impl Shell {
         self.close_search(window, cx);
         self.jobs.open = false;
         self.shelf_open = false;
+        self.library = None;
         self.leave_chat();
         self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
         self.stop_edit(window, cx);
@@ -2121,7 +2131,7 @@ impl Shell {
 
     /// Halaman lain sedang menutupi percakapan.
     fn on_page(&self) -> bool {
-        self.jobs.open || self.shelf_open || self.thread.is_some()
+        self.jobs.open || self.shelf_open || self.library.is_some() || self.thread.is_some()
     }
 
     fn by_key(&self, key: &str) -> Option<&SessionSummary> {
@@ -2992,6 +3002,8 @@ impl Render for Shell {
                                 div().flex_1().min_w_0().h_full().flex().flex_col()
                                     .child(if self.jobs.open {
                                         self.render_jobs(cx)
+                                    } else if self.library.is_some() {
+                                        self.render_library(cx)
                                     } else if self.shelf_open {
                                         self.render_shelf(cx)
                                     } else if self.thread.is_some() {

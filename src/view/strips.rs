@@ -88,6 +88,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.jobs.open = false;
                     this.shelf_open = false;
+                    this.library = None;
                     this.thread = None;
                     this.composer.update(cx, |s, cx| s.focus(window, cx));
                     cx.notify();
