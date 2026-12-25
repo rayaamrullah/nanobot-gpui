@@ -64,6 +64,10 @@ pub(super) fn is_active(task: &SubagentTask) -> bool {
     matches!(task.state.as_str(), "queued" | "running" | "stopping")
 }
 
+fn matches(query: &str, fields: [Option<&str>; 3]) -> bool {
+    fields.into_iter().flatten().any(|f| f.to_lowercase().contains(query))
+}
+
 fn state_label(task: &SubagentTask) -> &'static str {
     match task.state.as_str() {
         "queued" => tr!("Menunggu giliran", "Queued"),
@@ -200,6 +204,17 @@ impl Shell {
                     .tooltip(tr!("Buka topik baru untuk meminta agent membuat jadwal", "Open a new topic to ask the agent for a schedule"))
                     .on_click(cx.listener(|this, _, window, cx| this.draft_job(window, cx))),
             );
+        let query = self.job_filter.read(cx).value().trim().to_lowercase();
+        let shown = |job: &Job| {
+            let topic = job.session_key().and_then(|key| self.sessions.iter().find(|s| s.key == key)).map(|s| s.title.as_str());
+            matches(&query, [Some(job.name.as_str()), job.payload.message.as_deref(), topic])
+        };
+        let filter = (list.len() > 3 && self.jobs.month.is_none()).then(|| {
+            div().pt_4().child(Input::new(&self.job_filter).small().aria_label(tr!("Saring jadwal", "Filter schedules")))
+        });
+        let missing = (filter.is_some() && !query.is_empty() && !list.iter().any(|j| shown(j))).then(|| {
+            div().pt_6().text_color(theme.muted_foreground).child(tr!("Tidak ada jadwal yang cocok.", "No matching schedules."))
+        });
         let error = self.error.clone().map(|message| div().pt_3().text_color(theme.danger).child(message));
         let empty = list.is_empty().then(|| {
             div().pt_6().text_color(theme.muted_foreground).child(if self.jobs.loaded {
@@ -210,7 +225,7 @@ impl Shell {
         });
         let month = self.jobs.month.as_ref().map(|month| self.render_calendar(month, cx));
         let groups = Group::ALL.into_iter().filter(|_| self.jobs.month.is_none()).filter_map(|group| {
-            let rows: Vec<&Job> = list.iter().filter(|j| j.group() == group).collect();
+            let rows: Vec<&Job> = list.iter().filter(|j| j.group() == group && shown(j)).collect();
             (!rows.is_empty()).then(|| {
                 div()
                     .pt_6()
@@ -226,7 +241,7 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .child(column.child(head).children(error).children(empty).children(month).children(groups))
+            .child(column.child(head).children(filter).children(error).children(empty).children(missing).children(month).children(groups))
             .into_any_element()
     }
 
@@ -310,7 +325,7 @@ impl Shell {
             _ => None,
         };
         let message = job.payload.message.as_deref().map(str::trim).filter(|m| !m.is_empty());
-        let (run_id, edit_id, delete_id, name) = (job.id.clone(), job.id.clone(), job.id.clone(), job.name.clone());
+        let (run_id, edit_id, move_id, delete_id, name) = (job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone(), job.name.clone());
         div()
             .pl_6()
             .pb_4()
@@ -372,6 +387,11 @@ impl Shell {
                         .child(Button::new("job-edit").ghost().small().label("Edit").on_click(cx.listener(
                             move |this, _, window, cx| this.ask_edit_job(&edit_id, window, cx),
                         )))
+                        .when(!job.is_trigger() && job.session_key().is_some(), |d| {
+                            d.child(Button::new("job-move").ghost().small().label(tr!("Pindahkan", "Move")).on_click(cx.listener(
+                                move |this, _, window, cx| this.ask_move_job(&move_id, window, cx),
+                            )))
+                        })
                         .child(Button::new("job-delete").ghost().small().label(tr!("Hapus", "Delete")).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.dialog = Some(Dialog::DeleteJob { id: delete_id.clone(), name: one_line(&name) });

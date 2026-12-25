@@ -6,7 +6,7 @@ use crate::jobs::{self, Kind};
 use crate::prefs::{self, Look, Prefs};
 use crate::worker::Page;
 
-/// Batas gateway untuk satu kutipan.
+/// Batas gateway untuk semua kutipan dalam satu pesan.
 const QUOTE_LIMIT: usize = 4000;
 
 /// Pesan yang menunggu giliran sebuah topik selesai.
@@ -50,15 +50,21 @@ impl Shell {
         let Some(Block::Answer { text, .. }) = self.transcript.blocks.get(index) else { return };
         let picked = self.picked.take().filter(|(at, t)| *at == index && !t.trim().is_empty()).map(|(_, t)| t);
         let quote = picked.unwrap_or_else(|| text.clone());
-        self.quote = Some(quote.trim().chars().take(QUOTE_LIMIT).collect());
+        let gap = crate::worker::QUOTE_BREAK.len();
+        let used: usize = self.quotes.iter().map(|q| q.chars().count() + gap).sum();
+        let quote: String = quote.trim().chars().take(QUOTE_LIMIT.saturating_sub(used)).collect();
+        if quote.is_empty() {
+            self.error = Some(tr!("Kutipannya sudah mencapai batas 4.000 karakter. Buang salah satu dulu.", "Quotes have reached the 4,000 character limit. Remove one first.").into());
+        } else if !self.quotes.contains(&quote) {
+            self.quotes.push(quote);
+        }
         self.composer.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
-    pub(super) fn render_quote(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn render_quotes(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
-        let quote = self.quote.as_ref()?;
-        Some(
+        let row = |(i, quote): (usize, &String)| {
             div()
                 .mx_1()
                 .mb_2()
@@ -73,17 +79,21 @@ impl Shell {
                 .child(Icon::from(IconName::TextQuote).size_4().flex_none().text_color(theme.primary))
                 .child(div().flex_1().min_w_0().line_clamp(2).text_ellipsis().text_color(theme.muted_foreground).child(one_line(quote)))
                 .child(
-                    Button::new("drop-quote")
+                    Button::new(("drop-quote", i))
                         .ghost()
                         .xsmall()
                         .icon(Icon::from(IconName::X))
                         .accessibility_label(tr!("Batalkan kutipan", "Remove quote"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.quote = None;
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if i < this.quotes.len() {
+                                this.quotes.remove(i);
+                            }
                             cx.notify();
                         })),
-                ),
-        )
+                )
+                .into_any_element()
+        };
+        self.quotes.iter().enumerate().map(row).collect()
     }
 
     // --------------------------------------------------------- antrean
@@ -145,8 +155,12 @@ impl Shell {
 
     pub(super) fn put_back(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
         self.files = draft.files;
-        self.quote = draft.quote;
-        self.fill_composer(draft.text, window, cx);
+        if !draft.quotes.is_empty() {
+            self.quotes = draft.quotes;
+        }
+        // Spasi di depan membedakan pesan biasa dari perintah shell.
+        let text = if !draft.shell && is_shell(&draft.text) { format!(" {}", draft.text) } else { draft.text };
+        self.fill_composer(text, window, cx);
         cx.notify();
     }
 
@@ -168,7 +182,7 @@ impl Shell {
                 .child(div().px_2().py_0p5().text_xs().text_color(theme.muted_foreground).child(note))
                 .child(div().id("queue").max_h(px(140.)).overflow_y_scroll().children(queue.items.iter().enumerate().map(
                     |(i, draft)| {
-                        let extra = match (draft.files.len(), draft.quote.is_some()) {
+                        let extra = match (draft.files.len(), !draft.quotes.is_empty()) {
                             (0, false) => None,
                             (0, true) => Some(tr!("dengan kutipan", "with a quote").to_string()),
                             (n, _) => Some(crate::lang::count(trf!("{n} lampiran", "{n} attachments"))),
@@ -273,6 +287,15 @@ impl Shell {
                         .accessibility_label(tr!("Ke pesanmu berikutnya", "Go to your next message"))
                         .on_click(cx.listener(|this, _, _, cx| this.jump(true, cx))),
                 )
+                .child(
+                    Button::new("all-questions")
+                        .ghost()
+                        .small()
+                        .icon(Icon::from(IconName::TextSearch))
+                        .tooltip(tr!("Semua pesanmu di topik ini", "All your messages in this topic"))
+                        .accessibility_label(tr!("Semua pesanmu di topik ini", "All your messages in this topic"))
+                        .on_click(cx.listener(|this, _, window, cx| this.ask_question(window, cx))),
+                )
         })
     }
 
@@ -348,6 +371,8 @@ impl Shell {
                                 .item(languages("English", english, |p, _| p.english = true, 0.))
                         })
                         .item(item(tr!("Kelompokkan topik per proyek", "Group topics by project"), now.by_project, |p, _| p.by_project = !p.by_project, 0.))
+                        .item(item(tr!("Langkah agent langsung terbuka", "Show agent steps expanded"), now.steps_open, |p, _| p.steps_open = !p.steps_open, 0.))
+                        .item(item(tr!("Bunyi saat jawaban selesai", "Sound when an answer is ready"), now.sound, |p, _| p.sound = !p.sound, 0.))
                         .separator()
                         .item(host(tr!("Server nanobot", "nanobot servers"), || Dialog::Servers(Servers::Loading), false))
                         .item(host(tr!("Cek versi baru", "Check for updates"), || Dialog::Release(Release::Checking), offline))
@@ -441,6 +466,13 @@ impl Shell {
 
     pub(super) fn job_saved(&mut self, id: &str, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
         match &mut self.dialog {
+            Some(Dialog::MoveJob(form)) if form.id == id => match result {
+                Ok(()) => self.close_dialog(window, cx),
+                Err(err) => {
+                    form.saving = false;
+                    form.error = Some(err);
+                }
+            },
             Some(Dialog::EditJob(form)) if form.id == id => match result {
                 Ok(()) => self.close_dialog(window, cx),
                 Err(err) => {
@@ -667,6 +699,12 @@ impl Shell {
     }
 }
 
+/// Teks kotak pesan yang dijalankan sebagai perintah shell. `![` adalah gambar
+/// markdown, dan spasi di depan membuatnya pesan biasa.
+pub(super) fn is_shell(raw: &str) -> bool {
+    raw.strip_prefix('!').is_some_and(|rest| !rest.starts_with(['[', '!']) && !rest.trim().is_empty())
+}
+
 /// Hanya kolom yang berubah; gateway membiarkan sisanya.
 fn changes(job: &jobs::Job, kind: Kind, name: &str, message: &str, when: &str) -> Result<serde_json::Value, &'static str> {
     let mut values = serde_json::Map::new();
@@ -705,9 +743,15 @@ fn question(users: &[usize], top: usize, inside: bool, forward: bool) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{changes, question};
+    use super::{changes, is_shell, question};
     use crate::jobs::{Job, Kind};
     use serde_json::json;
+
+    #[test]
+    fn only_a_leading_bang_runs_in_the_shell() {
+        assert!(is_shell("!git status") && is_shell("! dir"));
+        assert!(!is_shell(" !git status") && !is_shell("!") && !is_shell("![a](b.png)") && !is_shell("!!") && !is_shell("halo!"));
+    }
 
     #[test]
     fn jumps_between_questions() {

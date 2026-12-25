@@ -21,6 +21,26 @@ impl Shell {
         }
     }
 
+    /// Pilih topik yang lama tidak dipakai. Yang disematkan, terjadwal, atau
+    /// sedang dibuka tidak ikut.
+    fn choose_old(&mut self, cx: &mut Context<Self>) {
+        let today = chrono::Local::now().date_naive();
+        let old = self.sessions.iter().filter(|s| {
+            stale(s.updated_at.as_deref(), today)
+                && !self.pinned.contains(&s.key)
+                && !s.running
+                && self.current.as_ref() != Some(&s.chat_id)
+                && !self.jobs.jobs.iter().any(|j| j.session_key() == Some(s.key.as_str()))
+        });
+        let keys: Vec<String> = old.map(|s| s.key.clone()).collect();
+        if keys.is_empty() {
+            self.error = Some(tr!("Tidak ada topik yang lebih dari 30 hari tidak dipakai.", "No topics have been unused for more than 30 days.").into());
+        } else {
+            self.chosen = Some(keys);
+        }
+        cx.notify();
+    }
+
     fn archive_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let keys = self.chosen.take().unwrap_or_default();
         if keys.is_empty() {
@@ -92,6 +112,15 @@ impl Shell {
                     trf!("{count} dipilih", "{count} selected")
                 }))
                 .child(
+                    Button::new("chosen-old")
+                        .ghost()
+                        .small()
+                        .icon(Icon::from(IconName::Clock))
+                        .tooltip(tr!("Pilih yang lebih dari 30 hari tidak dipakai", "Select those unused for more than 30 days"))
+                        .accessibility_label(tr!("Pilih topik lama", "Select old topics"))
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_old(cx))),
+                )
+                .child(
                     Button::new("chosen-archive")
                         .ghost()
                         .small()
@@ -124,5 +153,21 @@ impl Shell {
                         })),
                 ),
         )
+    }
+}
+
+fn stale(updated: Option<&str>, today: chrono::NaiveDate) -> bool {
+    let day = updated.and_then(|t| t.get(..10)).and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+    day.is_some_and(|d| (today - d).num_days() > 30)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unknown_dates_are_never_old() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        assert!(super::stale(Some("2026-11-20T08:00:00"), today));
+        assert!(!super::stale(Some("2026-11-25T08:00:00"), today));
+        assert!(!super::stale(None, today) && !super::stale(Some("rusak"), today));
     }
 }

@@ -39,10 +39,12 @@ mod calendar;
 mod extras;
 mod folder;
 mod host;
+mod moving;
 mod panels;
 mod shelf;
 mod status;
 mod strips;
+mod viewer;
 use host::{Release, Servers, Voice};
 use strips::Temporary;
 use panels::{JobsPage, Tasks};
@@ -54,7 +56,8 @@ enum Link {
 }
 
 enum SideRow {
-    Header(SharedString),
+    /// Nama kelompok, dan path-nya kalau itu sebuah proyek.
+    Header(SharedString, Option<String>),
     Topic(usize),
 }
 
@@ -68,6 +71,9 @@ enum Hit {
 /// Dialog di atas jendela.
 enum Dialog {
     Rename { key: String, input: Entity<InputState> },
+    RenameProject { path: String, input: Entity<InputState> },
+    Questions { input: Entity<InputState> },
+    MoveJob(moving::MoveJob),
     /// `jobs` terisi kalau gateway menahan penghapusan karena jadwal.
     Delete { key: String, title: SharedString, jobs: Vec<OwnedJob> },
     /// Kunci dan judulnya; `skipped` percakapan yang tidak bisa dihapus.
@@ -88,6 +94,12 @@ pub struct Shell {
     hid_sidebar: bool,
     /// Kelompok panel yang dibuat di WebUI, berisi kunci topik.
     groups: Vec<Vec<String>>,
+    /// Nama proyek pengganti, menurut `session_ops::project_key`.
+    project_names: HashMap<String, String>,
+    /// Lebar panel utama dibanding seluruhnya.
+    ratio: f32,
+    viewer: Option<viewer::Viewer>,
+    job_filter: Entity<InputState>,
     voice: Voice,
     tx: UnboundedSender<Cmd>,
     link: Link,
@@ -136,7 +148,7 @@ pub struct Shell {
     draft_changed: bool,
     /// Berkas yang akan ikut pesan berikutnya.
     files: Vec<Attachment>,
-    quote: Option<String>,
+    quotes: Vec<String>,
     /// Teks yang sedang dipilih di blok jawaban ini, saat kursor masuk ke tombolnya.
     picked: Option<(usize, String)>,
     queues: HashMap<String, extras::Queue>,
@@ -236,7 +248,13 @@ impl Shell {
                 });
             });
         }
+        let job_filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("Saring jadwal", "Filter schedules")));
         let subs = vec![
+            cx.subscribe(&job_filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&composer, window, Self::on_composer),
             // Diagram selesai digambar: tinggi barisnya berubah.
             cx.observe_global::<crate::diagram::Diagrams>(|this, cx| {
@@ -262,6 +280,10 @@ impl Shell {
             split: None,
             hid_sidebar: false,
             groups: Vec::new(),
+            project_names: HashMap::new(),
+            ratio: 0.5,
+            viewer: None,
+            job_filter,
             voice: Voice::Off,
             tx,
             link: Link::Connecting,
@@ -290,7 +312,7 @@ impl Shell {
             draft_scope: WorkspaceScope::default(),
             draft_changed: false,
             files: test_files(),
-            quote: None,
+            quotes: Vec::new(),
             picked: None,
             queues: HashMap::new(),
             thread: None,
@@ -372,7 +394,8 @@ impl Shell {
                 self.transcript.settle();
                 self.sync(0, cx);
             }
-            UiEvent::Sessions { list, archived, pinned, groups } => {
+            UiEvent::Sessions { list, archived, pinned, groups, projects } => {
+                self.project_names = projects;
                 self.groups = groups;
                 self.sessions = list;
                 self.shelf = archived;
@@ -566,6 +589,8 @@ impl Shell {
                     self.scroller.update(cx, |s, cx| s.remeasure(cx));
                 }
             }
+            UiEvent::Picture { url, png } => self.on_picture(&url, png, cx),
+            UiEvent::JobPlaces { id, result } => self.on_job_places(&id, result),
             UiEvent::FileReady(path) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if attach::opens_safely(&name) {
@@ -774,7 +799,7 @@ impl Shell {
         if self.current.as_deref() != Some(chat_id.as_str()) {
             self.leave_chat();
             self.stop_edit(window, cx);
-            self.quote = None;
+            self.quotes.clear();
             self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
             self.arrive(Some(chat_id.clone()), cx);
             self.effort = None;
@@ -808,7 +833,7 @@ impl Shell {
         self.leave_chat();
         self.stop_edit(window, cx);
         self.thread = None;
-        self.quote = None;
+        self.quotes.clear();
         self.arrive(Some(chat_id.clone()), cx);
         self.marked = None;
         self.drop_thumbs(window, cx);
@@ -839,7 +864,7 @@ impl Shell {
         self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
         self.stop_edit(window, cx);
         self.thread = None;
-        self.quote = None;
+        self.quotes.clear();
         self.reloading = false;
         self.arrive(None, cx);
         self.effort = None;
@@ -900,6 +925,11 @@ impl Shell {
             self.submit_edit(text, window, cx);
             return;
         }
+        if self.shell_typed(cx) && !self.files.is_empty() {
+            self.error = Some(tr!("Perintah shell tidak bisa membawa lampiran. Lepas dulu lampirannya, atau awali pesannya dengan spasi.", "Shell commands cannot carry attachments. Remove them, or start the message with a space.").into());
+            cx.notify();
+            return;
+        }
         self.error = None;
         let Some(draft) = self.take_draft(window, cx) else { return };
         // Perintah seperti /stop memang untuk giliran yang sedang berjalan.
@@ -910,12 +940,19 @@ impl Shell {
         cx.notify();
     }
 
+    /// Isi kotak akan dijalankan sebagai perintah shell.
+    fn shell_typed(&self, cx: &App) -> bool {
+        let own = !self.current.as_deref().is_some_and(|c| c.starts_with("channel."));
+        own && self.editing.is_none() && extras::is_shell(&self.composer.read(cx).value())
+    }
+
     /// Ambil isi kotak pesan beserta lampiran dan kutipannya.
     fn take_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Draft> {
         let text = self.composer.read(cx).value().trim().to_string();
         if text.is_empty() && self.files.is_empty() {
             return None;
         }
+        let shell = self.shell_typed(cx);
         let refs = menus::references(&text, self.menu_data.items(MenuKind::Mention));
         // Gateway mengganti semua pilihan sekaligus, jadi yang lain ikut dikirim.
         let options = self.effort.clone().map(|effort| {
@@ -924,12 +961,14 @@ impl Shell {
         });
         let files = std::mem::take(&mut self.files);
         self.composer.update(cx, |s, cx| s.set_value("", window, cx));
-        Some(Draft { text, refs, files, quote: self.quote.take(), options })
+        // Kutipan tidak berguna untuk shell, jadi menunggu pesan berikutnya.
+        let quotes = if shell { Vec::new() } else { std::mem::take(&mut self.quotes) };
+        Some(Draft { text, refs, files, quotes, shell, options })
     }
 
     fn dispatch(&mut self, chat_id: Option<String>, draft: Draft, cx: &mut Context<Self>) {
         let here = chat_id == self.current;
-        let text = draft.text.clone();
+        let (text, shell) = (draft.text.clone(), draft.shell);
         let mut media = Vec::new();
         if here {
             for file in &draft.files {
@@ -961,7 +1000,7 @@ impl Shell {
         if !here {
             return;
         }
-        self.command = text.starts_with('/') && !self.working;
+        self.command = (text.starts_with('/') || shell) && !self.working;
         self.working = true;
         self.marked = None;
         if let Change::From(first) = self.transcript.push_user(&text, media, None) {
@@ -1198,6 +1237,24 @@ impl Shell {
         cx.notify();
     }
 
+    fn ask_rename_project(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.project_names.get(&crate::session_ops::project_key(&path)).cloned().unwrap_or_default();
+        let folder = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or_default().to_string();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(folder));
+        input.update(cx, |s, cx| {
+            s.insert(name, window, cx);
+            s.select_all(window, cx);
+            s.focus(window, cx);
+        });
+        self._dialog_sub = Some(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.confirm_dialog(window, cx);
+            }
+        }));
+        self.dialog = Some(Dialog::RenameProject { path, input });
+        cx.notify();
+    }
+
     fn ask_delete(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.by_key(&key) else { return };
         self.dialog = Some(Dialog::Delete { key, title: one_line(&session.title), jobs: Vec::new() });
@@ -1225,6 +1282,18 @@ impl Shell {
                     session.title = title.clone();
                 }
                 self.cmd(Cmd::Rename(key, title));
+            }
+            Some(Dialog::RenameProject { path, input }) => {
+                let cmd = Cmd::RenameProject(path.clone(), input.read(cx).value().trim().to_string());
+                self.cmd(cmd);
+            }
+            Some(Dialog::Questions { .. }) => {
+                self.first_question(window, cx);
+                return;
+            }
+            Some(Dialog::MoveJob(_)) => {
+                self.move_job(cx);
+                return;
             }
             Some(Dialog::Delete { key, jobs, .. }) => {
                 let cmd = Cmd::Delete { key: key.clone(), jobs: jobs.iter().map(|j| j.id.clone()).collect() };
@@ -1377,41 +1446,47 @@ impl Shell {
         let today = chrono::Local::now().date_naive();
         let by_project = crate::prefs::get(cx).by_project;
         // Urutan kelompok mengikuti topik terbaru di dalamnya.
-        let mut groups: Vec<(SharedString, Vec<usize>)> = Vec::new();
-        let mut push = |name: SharedString, index: usize| match groups.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, rows)) => rows.push(index),
-            None => groups.push((name, vec![index])),
+        let mut groups: Vec<(SharedString, Option<String>, Vec<usize>)> = Vec::new();
+        let mut push = |name: SharedString, path: Option<String>, index: usize| {
+            // Dua folder bisa bernama sama; path-nya yang membedakan.
+            match groups.iter_mut().find(|(n, p, _)| *n == name && *p == path) {
+                Some((_, _, rows)) => rows.push(index),
+                None => groups.push((name, path, vec![index])),
+            }
         };
         let active: Vec<bool> = self.sessions.iter().map(|s| self.lively(s)).collect();
         for (i, _) in active.iter().enumerate().filter(|(_, on)| **on) {
-            push(tr!("Aktif", "Active").into(), i);
+            push(tr!("Aktif", "Active").into(), None, i);
         }
         for (i, s) in self.sessions.iter().enumerate() {
             if self.pinned.contains(&s.key) && !active[i] {
-                push(tr!("Disematkan", "Pinned").into(), i);
+                push(tr!("Disematkan", "Pinned").into(), None, i);
             }
         }
         for (i, s) in self.sessions.iter().enumerate() {
             if self.pinned.contains(&s.key) || active[i] {
                 continue;
             }
-            let name = if !by_project {
-                age_group(s.updated_at.as_deref(), today).into()
-            } else {
-                project_group(s)
-            };
-            push(name, i);
+            if !by_project {
+                push(age_group(s.updated_at.as_deref(), today).into(), None, i);
+                continue;
+            }
+            let path = s.workspace_scope.as_ref().filter(|w| s.channel.is_none() && !w.project_path.is_empty());
+            let path = path.map(|w| crate::session_ops::project_key(&w.project_path));
+            let name = path.as_ref().and_then(|p| self.project_names.get(p)).map(|n| n.clone().into());
+            push(name.unwrap_or_else(|| project_group(s)), path, i);
         }
         self.rows = groups
             .into_iter()
-            .flat_map(|(name, rows)| std::iter::once(SideRow::Header(name)).chain(rows.into_iter().map(SideRow::Topic)))
+            .flat_map(|(name, path, rows)| std::iter::once(SideRow::Header(name, path)).chain(rows.into_iter().map(SideRow::Topic)))
             .collect();
     }
 
     fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         match &self.rows[index] {
-            SideRow::Header(name) => div()
+            SideRow::Header(name, path) => div()
+                .id(("group", index))
                 .h(px(34.))
                 .px_4()
                 .flex()
@@ -1420,7 +1495,17 @@ impl Shell {
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(div().truncate().child(name.clone()))
-                .into_any_element(),
+                .map(|d| {
+                    let Some(path) = path.clone() else { return d.into_any_element() };
+                    let shell = cx.entity().downgrade();
+                    d.context_menu(move |menu, _, _| {
+                        let (shell, path) = (shell.clone(), path.clone());
+                        menu.item(PopupMenuItem::new(tr!("Ganti nama proyek", "Rename project")).on_click(move |_, window, cx| {
+                            let _ = shell.update(cx, |this, cx| this.ask_rename_project(path.clone(), window, cx));
+                        }))
+                    })
+                    .into_any_element()
+                }),
             SideRow::Topic(i) => {
                 let session = &self.sessions[*i];
                 let active = !self.on_page() && self.current.as_deref() == Some(session.chat_id.as_str());
@@ -1809,7 +1894,9 @@ impl Shell {
                 .overflow_hidden()
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .when(opens, |d| {
-                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.open_media(&file, cx)))
+                    d.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                        if file.kind == "image" { this.view_image(&file, window, cx) } else { this.open_media(&file, cx) }
+                    }))
                 });
             match self.thumbs.get(&m.url).cloned().flatten() {
                 Some(image) => {
@@ -1849,6 +1936,8 @@ impl Shell {
             parts.join(" · ")
         };
         let failed = steps.failed_count();
+        // `steps.open` mencatat klik; artinya terbalik kalau bawaannya terbuka.
+        let open = steps.open != crate::prefs::get(cx).steps_open;
         div()
             .flex()
             .flex_col()
@@ -1871,7 +1960,7 @@ impl Shell {
                             if live {
                                 d.child(Spinner::new().small().color(theme.primary))
                             } else {
-                                let icon = if steps.open { IconName::ChevronDown } else { IconName::ChevronRight };
+                                let icon = if open { IconName::ChevronDown } else { IconName::ChevronRight };
                                 d.child(Icon::from(icon).size_4())
                             }
                         })
@@ -1887,7 +1976,7 @@ impl Shell {
                         })),
                 ),
             )
-            .when(steps.open, |d| {
+            .when(open, |d| {
                 d.child(
                     div()
                         .mt_1()
@@ -2392,7 +2481,18 @@ impl Shell {
                                 move |style, _, _, _| style.border_color(color)
                             })
                             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_paths(&paths.0, cx)))
-                            .children(self.render_quote(cx).filter(|_| self.editing.is_none()))
+                            .children(self.render_quotes(cx).into_iter().filter(|_| self.editing.is_none()))
+                            .when(self.shell_typed(cx), |d| {
+                                let place = if scope.project_path.is_empty() { tr!("folder kerja nanobot", "the nanobot workspace").into() } else { scope.name() };
+                                d.child(
+                                    div().mb_2().px_3().py_1p5().flex().items_center().gap_2().rounded(theme.radius).bg(theme.muted)
+                                        .child(Icon::from(IconName::Terminal).size_4().flex_none().text_color(theme.primary))
+                                        .child(div().flex_1().min_w_0().child(trf!(
+                                            "Dijalankan langsung sebagai perintah shell di {place}, tanpa agent. Awali dengan spasi kalau ini pesan biasa.",
+                                            "Runs directly as a shell command in {place}, without the agent. Start with a space to send it as a message."
+                                        ))),
+                                )
+                            })
                             .children(files)
                             .child(Textarea::new(&self.composer).on_paste({
                                 let shell = shell.clone();
@@ -2559,6 +2659,15 @@ impl Shell {
             Dialog::Rename { input, .. } => div()
                 .child(head(tr!("Ganti nama topik", "Rename topic").into()))
                 .child(div().mt_3().child(Input::new(input).aria_label(tr!("Nama topik", "Topic name")))),
+            Dialog::RenameProject { path, input } => div()
+                .child(head(tr!("Ganti nama proyek", "Rename project").into()))
+                .child(div().mt_2().line_height(relative(1.5)).text_color(theme.muted_foreground).child(trf!(
+                    "Hanya nama di daftar yang berubah, foldernya tetap {path}. Kosongkan untuk kembali ke nama folder.",
+                    "Only the name in the list changes; the folder stays {path}. Leave empty to use the folder name."
+                )))
+                .child(div().mt_3().child(Input::new(input).aria_label(tr!("Nama proyek", "Project name")))),
+            Dialog::Questions { input } => self.render_questions(input, cx),
+            Dialog::MoveJob(form) => self.render_move_job(form, cx),
             Dialog::EditJob(form) => self.render_job_form(form, cx),
             Dialog::Release(release) => self.render_release(release, cx),
             Dialog::Servers(page) => self.render_servers(page, cx),
@@ -2619,6 +2728,12 @@ impl Shell {
             }
             Dialog::DeleteMany { topics, .. } => Button::new("dialog-ok").danger().label(trf!("Hapus {} topik", "Delete selected ({})", topics.len())),
             Dialog::DeleteJob { .. } => Button::new("dialog-ok").danger().label(tr!("Hapus jadwal", "Delete schedule")),
+            Dialog::RenameProject { .. } => Button::new("dialog-ok").primary().label(tr!("Simpan", "Save")),
+            Dialog::Questions { .. } => Button::new("dialog-ok").primary().label(tr!("Ke yang teratas", "Go to the first")),
+            Dialog::MoveJob(form) => Button::new("dialog-ok")
+                .primary()
+                .label(if form.saving { tr!("Memindahkan", "Moving") } else { tr!("Pindahkan", "Move") })
+                .disabled(!form.ready()),
             Dialog::Rename { input, .. } => Button::new("dialog-ok")
                 .primary()
                 .label(tr!("Simpan", "Save"))
@@ -2637,7 +2752,7 @@ impl Shell {
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(if matches!(dialog, Dialog::EditJob(_) | Dialog::Folder(_)) { 64. } else { 140. }))
+                .pt(px(if matches!(dialog, Dialog::EditJob(_) | Dialog::Folder(_) | Dialog::MoveJob(_) | Dialog::Questions { .. }) { 64. } else { 140. }))
                 .on_click(cx.listener(|this, _, window, cx| {
                     // Klik di luar tidak boleh membuang isian.
                     if !matches!(this.dialog, Some(Dialog::EditJob(_))) {
@@ -2648,7 +2763,7 @@ impl Shell {
                     div()
                         .id("dialog")
                         .track_focus(&self.dialog_focus)
-                        .w(px(if matches!(dialog, Dialog::EditJob(_) | Dialog::Folder(_)) { 520. } else { 420. }))
+                        .w(px(if matches!(dialog, Dialog::EditJob(_) | Dialog::Folder(_) | Dialog::MoveJob(_) | Dialog::Questions { .. }) { 520. } else { 420. }))
                         .max_w(relative(0.92))
                         .p_5()
                         .rounded(theme.radius_lg)
@@ -2728,7 +2843,8 @@ impl Shell {
                     div().flex().flex_wrap().justify_center().gap_4().text_color(theme.muted_foreground)
                         .child(hint("/", tr!("perintah", "commands")))
                         .child(hint("@", tr!("topik dan aplikasi", "topics and apps")))
-                        .child(hint("$", "skill")),
+                        .child(hint("$", "skill"))
+                        .child(hint("!", "shell")),
                 ))
                 .when(self.current.is_none(), |d| {
                     d.child(
@@ -2865,6 +2981,13 @@ impl Render for Shell {
                             .min_h_0()
                             .relative()
                             .flex()
+                            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SplitDrag>, _, cx| {
+                                let at = (event.event.position.x - event.bounds.left()) / event.bounds.size.width.max(px(1.));
+                                // Di bawah 440 px kotak pesannya tidak muat.
+                                let least = (px(440.) / event.bounds.size.width.max(px(1.))).clamp(0.25, 0.5);
+                                this.ratio = at.clamp(least, 1. - least);
+                                cx.notify();
+                            }))
                             .child(
                                 div().flex_1().min_w_0().h_full().flex().flex_col()
                                     .child(if self.jobs.open {
@@ -2884,14 +3007,45 @@ impl Render for Shell {
                                 d.child(self.render_tasks(floating, cx))
                             })
                             .children(self.split.clone().map(|pane| {
-                                div().flex_1().min_w_0().h_full().border_l_1().border_color(theme.border).child(pane)
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .w(relative(1. - self.ratio))
+                                    .h_full()
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .child(pane)
+                                    .child(
+                                        div()
+                                            .id("split-handle")
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(-4.))
+                                            .w(px(8.))
+                                            .h_full()
+                                            .occlude()
+                                            .cursor_col_resize()
+                                            .hover(|d| d.bg(theme.primary.opacity(0.35)))
+                                            .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| Empty))
+                                            // Klik dua kali mengembalikan ke tengah.
+                                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                                if event.click_count() > 1 {
+                                                    this.ratio = 0.5;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
                             })),
                     ),
             )
             .children(self.search.clone().map(|input| self.render_search(&input, cx)))
             .when(self.dialog.is_some(), |d| d.children(self.render_dialog(cx)))
+            .children(self.render_viewer(window, cx))
     }
 }
+
+/// Garis di antara dua panel sedang digeser.
+struct SplitDrag;
 
 const DIFF_LIMIT: usize = 200;
 fn offline() -> &'static str {

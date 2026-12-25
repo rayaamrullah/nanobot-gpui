@@ -111,6 +111,29 @@ impl SidebarState {
             .unwrap_or_default()
     }
 
+    /// Nama proyek pengganti menurut [`project_key`].
+    pub fn project_names(&self) -> std::collections::HashMap<String, String> {
+        let names = self.0.get("project_name_overrides").and_then(Value::as_object);
+        names.into_iter().flatten().filter_map(|(path, name)| Some((project_key(path), name.as_str()?.to_string()))).collect()
+    }
+
+    /// Nama kosong mengembalikan nama foldernya.
+    pub fn set_project_name(&mut self, path: &str, name: &str) {
+        let (key, name) = (project_key(path), name.trim());
+        if !self.0.is_object() {
+            self.0 = json!({});
+        }
+        if !self.0["project_name_overrides"].is_object() {
+            self.0["project_name_overrides"] = json!({});
+        }
+        if let Some(names) = self.0["project_name_overrides"].as_object_mut() {
+            names.retain(|old, _| project_key(old) != key);
+            if !name.is_empty() {
+                names.insert(key, name.into());
+            }
+        }
+    }
+
     /// Set or clear the display title of one session.
     pub fn set_title(&mut self, session_key: &str, title: &str) {
         if !self.0.is_object() {
@@ -141,6 +164,16 @@ impl SidebarState {
         toggle_key(&mut keys, session_key, pinned);
         self.set_string_list("pinned_keys", keys);
     }
+}
+
+/// Bentuk path yang dipakai WebUI sebagai kunci nama proyek.
+pub fn project_key(path: &str) -> String {
+    let mut path = path.replace('\\', "/");
+    if path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_lowercase() {
+        path[..1].make_ascii_uppercase();
+    }
+    let short = path.trim_end_matches('/');
+    if short.is_empty() { "/".into() } else { short.into() }
 }
 
 /// Add or remove one key, keeping the order the gateway already had.
@@ -384,6 +417,13 @@ impl<'a, T: Transport> SessionOps<'a, T> {
         }
     }
 
+    pub async fn rename_project(&self, path: &str, name: &str) -> Result<()> {
+        let mut state = fetch_sidebar_state(&self.creds).await?;
+        state.set_project_name(path, name);
+        mutate(self.transport, "sidebar.update", sidebar_update_payload(&state)).await?;
+        Ok(())
+    }
+
     pub async fn pin(&self, session_key: &str, pinned: bool) -> Result<()> {
         let mut state = fetch_sidebar_state(&self.creds).await?;
         state.set_pinned(session_key, pinned);
@@ -467,6 +507,18 @@ impl<'a, T: Transport> SessionOps<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_names_follow_the_webui_key() {
+        assert_eq!(project_key("d:\\Project\\nanobot\\"), "D:/Project/nanobot");
+        assert_eq!(project_key("/"), "/");
+        let mut state = SidebarState::from_json(json!({"pinned_keys": ["a"], "project_name_overrides": {"D:/x": "Lama"}}));
+        state.set_project_name("D:\\x", " Baru ");
+        assert_eq!(state.as_json(), &json!({"pinned_keys": ["a"], "project_name_overrides": {"D:/x": "Baru"}}));
+        assert_eq!(state.project_names().get("D:/x").map(String::as_str), Some("Baru"));
+        state.set_project_name("D:/x", "");
+        assert!(state.project_names().is_empty());
+    }
 
     #[test]
     fn webui_panes_are_read_as_groups() {

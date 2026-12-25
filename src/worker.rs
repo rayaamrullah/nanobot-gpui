@@ -1,6 +1,7 @@
 //! Thread jaringan. UI tidak pernah menunggu HTTP atau WebSocket: ia mengirim
 //! [`Cmd`] dan menerima [`UiEvent`].
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,14 +25,19 @@ use crate::settings;
 /// `api_token` berlaku 300 detik, jadi diganti sebelum itu.
 const TOKEN_TTL: Duration = Duration::from_secs(240);
 
+/// Pemisah antarkutipan; gateway hanya menerima satu teks.
+pub const QUOTE_BREAK: &str = "\n\n---\n\n";
+
 /// Isi satu kiriman.
 #[derive(Debug, Clone, Default)]
 pub struct Draft {
     pub text: String,
     pub refs: References,
     pub files: Vec<Attachment>,
-    /// Potongan jawaban yang dibahas pesan ini; hanya dibaca model.
-    pub quote: Option<String>,
+    /// Potongan-potongan jawaban yang dibahas pesan ini; hanya dibaca model.
+    pub quotes: Vec<String>,
+    /// Dijalankan langsung sebagai perintah shell, tanpa agent.
+    pub shell: bool,
     /// Pilihan model yang diubah di topik ini, bentuknya persis di kabel.
     pub options: Option<Value>,
 }
@@ -62,6 +68,13 @@ pub enum Cmd {
     Pin(String, bool),
     Archive(Vec<String>, bool),
     Rename(String, String),
+    /// Path proyek dan nama barunya.
+    RenameProject(String, String),
+    /// Gambar untuk penampil; `path` terisi kalau berkasnya di komputer ini.
+    Picture { url: String, path: Option<std::path::PathBuf> },
+    /// Percakapan yang bisa ditempati jadwal ini.
+    JobPlaces(String),
+    MoveJob { id: String, values: Value },
     /// Jadwal yang ikut dihapus harus disebut satu per satu.
     Delete { key: String, jobs: Vec<String> },
     /// Topik yang punya jadwal dilewati.
@@ -119,7 +132,7 @@ pub struct Models {
 pub enum UiEvent {
     Connected,
     Disconnected(String),
-    Sessions { list: Vec<SessionSummary>, archived: Vec<SessionSummary>, pinned: Vec<String>, groups: Vec<Vec<String>> },
+    Sessions { list: Vec<SessionSummary>, archived: Vec<SessionSummary>, pinned: Vec<String>, groups: Vec<Vec<String>>, projects: HashMap<String, String> },
     Opened { chat_id: String, temporary: bool },
     History { chat_id: String, page: Page },
     /// `before` kursor yang diminta; `None` berarti gagal dimuat.
@@ -141,6 +154,8 @@ pub enum UiEvent {
     EditFailed { chat_id: String, source: String, text: String, message: String },
     Found { query: String, result: Result<Vec<Found>, String> },
     Thumb { url: String, png: Option<Vec<u8>> },
+    Picture { url: String, png: Option<Vec<u8>> },
+    JobPlaces { id: String, result: Result<Value, String> },
     FileReady(std::path::PathBuf),
     Menus(MenuData),
     Models(Models),
@@ -269,6 +284,7 @@ impl Api {
             Ok(mut list) => {
                 let mut pinned = Vec::new();
                 let mut groups = Vec::new();
+                let mut projects = HashMap::new();
                 if let Ok(state) = state {
                     let titles = state.title_overrides();
                     for session in &mut list {
@@ -278,9 +294,10 @@ impl Api {
                     }
                     pinned = state.pinned_keys();
                     groups = state.groups();
+                    projects = state.project_names();
                 }
                 let (archived, list) = list.into_iter().partition(|s| s.archived);
-                let _ = ui.send(UiEvent::Sessions { list, archived, pinned, groups });
+                let _ = ui.send(UiEvent::Sessions { list, archived, pinned, groups, projects });
             }
             Err(err) => {
                 let _ = ui.send(UiEvent::Error(trf!("Daftar topik gagal dimuat: {err:#}", "The topic list could not be loaded: {err:#}")));
@@ -636,6 +653,11 @@ async fn prepare(api: &Api, draft: &Draft) -> Result<Value> {
         turn_id: String::new(),
         webui: true,
     })?;
+    if draft.shell {
+        frame["user_shell"] = true.into();
+        frame["locale"] = crate::lang::code().into();
+        return Ok(frame);
+    }
     if let Value::Object(refs) = serde_json::to_value(&draft.refs)? {
         for (key, value) in refs {
             frame[key] = value;
@@ -646,8 +668,8 @@ async fn prepare(api: &Api, draft: &Draft) -> Result<Value> {
     if let Some(options) = &draft.options {
         frame["model_options"] = options.clone();
     }
-    if let Some(quote) = &draft.quote {
-        frame["quoted_context"] = quote.as_str().into();
+    if !draft.quotes.is_empty() {
+        frame["quoted_context"] = draft.quotes.join(QUOTE_BREAK).into();
     }
     if !draft.files.is_empty() {
         frame["media"] = Value::Array(api.upload(&draft.files).await?);
@@ -765,6 +787,22 @@ async fn handle(
                 };
                 let png = png.await.ok();
                 let _ = ui.send(UiEvent::Thumb { url, png });
+            });
+        }
+        Cmd::Picture { url, path } => {
+            let request = api.media(&url);
+            let ui = ui.clone();
+            tokio::spawn(async move {
+                let png = async {
+                    let bytes = match (path, request) {
+                        (Some(path), _) => std::fs::read(path)?,
+                        (None, Some(request)) => request.send().await?.error_for_status()?.bytes().await?.to_vec(),
+                        _ => return Err(anyhow!("alamat gambar tidak dikenal")),
+                    };
+                    tokio::task::spawn_blocking(move || attach::shrink(&bytes, 3_000, 3_000)).await?
+                };
+                let png = png.await.ok();
+                let _ = ui.send(UiEvent::Picture { url, png });
             });
         }
         Cmd::LocalThumb { url, file } => {
@@ -913,6 +951,11 @@ async fn handle(
             api.sessions(ui).await;
             result?;
         }
+        Cmd::RenameProject(path, name) => {
+            let result = SessionOps::new(api.creds(), link).rename_project(&path, &name).await;
+            api.sessions(ui).await;
+            result?;
+        }
         Cmd::Delete { key, jobs } => {
             let left = SessionOps::new(api.creds(), link).delete(&key, &jobs).await?;
             if left.is_empty() {
@@ -952,6 +995,18 @@ async fn handle(
                     return Err(refused(&format!("{err:#}")));
                 }
             }
+        }
+        Cmd::JobPlaces(id) => {
+            let result = api.json(&format!("/api/webui/automations/chats?id={}", history::encode_segment(&id))).await;
+            let result = result.map_err(|err| trf!("Daftar percakapan gagal dimuat: {err:#}", "The conversations could not be loaded: {err:#}"));
+            let _ = ui.send(UiEvent::JobPlaces { id, result });
+        }
+        Cmd::MoveJob { id, values } => {
+            let payload = serde_json::json!({ "id": id, "values": values });
+            let result = link.request("automation.change_chat", payload, DEFAULT_TIMEOUT).await;
+            api.jobs(ui).await;
+            let result = result.map(|_| ()).map_err(|err| move_error(&format!("{err:#}")));
+            let _ = ui.send(UiEvent::JobSaved { id, result });
         }
         Cmd::EditJob { id, values } => {
             let payload = serde_json::json!({ "id": id, "values": values });
@@ -1053,6 +1108,20 @@ fn edit_error(err: &str) -> String {
         .iter()
         .find(|(code, _)| err.contains(code))
         .map_or_else(|| trf!("Gateway menolak suntingan: {err}", "The gateway rejected the edit: {err}"), |(_, text)| text.to_string())
+}
+
+fn move_error(err: &str) -> String {
+    if err.contains("automation_chat_busy") {
+        tr!("Ada jadwal yang sedang berjalan. Coba lagi setelah selesai.", "A schedule is running. Try again when it finishes.").into()
+    } else if err.contains("automation_chat_unavailable") {
+        tr!("Percakapan itu sedang tidak bisa dipakai. Pilih yang lain.", "That conversation is not available. Choose another.").into()
+    } else if err.contains("automation_chat_conflict") {
+        tr!("Jadwalnya baru saja berubah. Tutup dialog ini, lalu buka lagi.", "The schedule just changed. Close this dialog, then open it again.").into()
+    } else if err.contains("automation_chat_empty") {
+        tr!("Jadwal ini tidak punya perintah. Isi dulu lewat Edit.", "This schedule has no instructions. Add them with Edit first.").into()
+    } else {
+        format!("{:#}", refused(err))
+    }
 }
 
 fn refused(err: &str) -> anyhow::Error {

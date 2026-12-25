@@ -227,7 +227,13 @@ impl Shell {
     /// Hanya untuk giliran yang dimulai dari sini, dan hanya kalau jendelanya
     /// tidak sedang dipakai. Jadwal yang rutin jalan tidak ikut memberi tahu.
     pub(super) fn notify_turn(&mut self, chat_id: &str, outcome: Option<&str>, window: &Window, cx: &mut Context<Self>) {
-        if !self.awaiting.remove(chat_id) || window.is_window_active() || outcome == Some("cancelled") {
+        if !self.awaiting.remove(chat_id) || outcome == Some("cancelled") {
+            return;
+        }
+        if crate::prefs::get(cx).sound {
+            chime();
+        }
+        if window.is_window_active() {
             return;
         }
         let here = self.current.as_deref() == Some(chat_id);
@@ -280,6 +286,19 @@ impl Shell {
         } else {
             self.open(tag.to_string(), window, cx);
         }
+    }
+}
+
+/// Bunyi pemberitahuan sesuai skema suara Windows.
+fn chime() {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBeep(kind: u32) -> i32;
+        }
+        // SAFETY: tanpa pointer, dan bunyinya diputar di belakang.
+        unsafe { MessageBeep(0x40) };
     }
 }
 

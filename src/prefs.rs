@@ -22,13 +22,17 @@ pub struct Prefs {
     pub text: f32,
     pub by_project: bool,
     pub english: bool,
+    /// Bunyi saat jawaban selesai.
+    pub sound: bool,
+    /// Langkah agent langsung terbuka, bukan terlipat.
+    pub steps_open: bool,
 }
 
 impl Global for Prefs {}
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: Look::System, text: 15., by_project: false, english: false }
+        Self { theme: Look::System, text: 15., by_project: false, english: false, sound: false, steps_open: false }
     }
 }
 

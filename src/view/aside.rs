@@ -208,6 +208,9 @@ impl Shell {
                 )
             })
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+            .children(opened.clone().map(|path| {
+                Clipboard::new("aside-copy").tooltip(tr!("Salin alamat berkas", "Copy file path")).value(path.to_string_lossy().into_owned())
+            }))
             .children(opened.map(|path| {
                 Button::new("aside-open")
                     .ghost()
