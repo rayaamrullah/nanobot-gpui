@@ -14,7 +14,7 @@ use crate::gateway::{self, Connection};
 use crate::history::{self, SessionSummary};
 use crate::mutate::DEFAULT_TIMEOUT;
 use crate::menus::{self, MenuData, References};
-use crate::protocol::{InboundEvent, Media, OutboundEvent, SubagentTask, WorkspaceScope};
+use crate::protocol::{ContextFile, InboundEvent, Media, OutboundEvent, SubagentTask, WorkspaceScope};
 use crate::session_ops::{self, OwnedJob, SessionOps};
 use crate::workspace::{self, Choice};
 use crate::{config, settings};
@@ -46,15 +46,24 @@ pub enum Cmd {
     OpenFile(Media),
     Send { chat_id: String, draft: Draft },
     /// Topik baru dibuat di gateway hanya saat pesan pertamanya dikirim.
-    SendNew { draft: Draft, scope: Option<WorkspaceScope> },
+    SendNew { draft: Draft, scope: Option<WorkspaceScope>, temporary: bool },
+    /// Buang obrolan sementara.
+    Discard(String),
+    /// `action`: continue atau dismiss.
+    Recover { chat_id: String, id: String, action: &'static str },
+    Preview { chat_id: String, path: String, temporary: bool },
+    /// Berkas yang ada di konteks model.
+    ContextFiles(String),
     Stop(String),
     SetModel(String),
     SetAccess { chat_id: String, path: String, mode: String },
     Pin(String, bool),
-    Archive(String, bool),
+    Archive(Vec<String>, bool),
     Rename(String, String),
     /// Jadwal yang ikut dihapus harus disebut satu per satu.
     Delete { key: String, jobs: Vec<String> },
+    /// Topik yang punya jadwal dilewati.
+    DeleteMany(Vec<String>),
     /// `last` pesan pengguna terakhir yang ikut, `after` jumlah pesan sesudahnya.
     Fork { chat_id: String, title: String, last: Option<String>, after: usize },
     /// Halaman riwayat sebelum kursor ini.
@@ -89,11 +98,14 @@ pub enum UiEvent {
     Connected,
     Disconnected(String),
     Sessions { list: Vec<SessionSummary>, archived: Vec<SessionSummary>, pinned: Vec<String> },
-    Opened(String),
+    Opened { chat_id: String, temporary: bool },
     History { chat_id: String, page: Page },
     /// `before` kursor yang diminta; `None` berarti gagal dimuat.
     Older { chat_id: String, before: String, page: Option<Page> },
     Deleted(String),
+    DeletedMany { done: Vec<String>, scheduled: usize, failed: Option<String> },
+    Preview { path: String, result: Result<Value, String> },
+    ContextFiles { chat_id: String, result: Result<Vec<ContextFile>, String> },
     /// Belum dihapus: topik ini masih punya jadwal.
     DeleteBlocked { key: String, jobs: Vec<OwnedJob> },
     Forked(String),
@@ -306,6 +318,21 @@ impl Api {
         Ok(page)
     }
 
+    async fn preview(&self, chat_id: &str, path: &str) -> std::result::Result<Value, String> {
+        let key = history::encode_segment(&history::session_key(chat_id));
+        let url = format!(
+            "{}/api/sessions/{key}/file-preview?path={}",
+            self.base.trim_end_matches('/'),
+            history::encode_segment(path)
+        );
+        let reply = self.http.get(url).bearer_auth(&self.token).send().await.map_err(|err| format!("{err:#}"))?;
+        let status = reply.status();
+        if status.is_success() {
+            return reply.json().await.map_err(|err| format!("{err:#}"));
+        }
+        Err(format!("{} (status {})", reply.text().await.unwrap_or_default().trim(), status.as_u16()))
+    }
+
     async fn upload(&self, files: &[Attachment]) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         for file in files {
@@ -452,7 +479,7 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
     tokio::join!(api.sessions(ui), api.models(ui), api.projects(ui), api.jobs(ui));
     api.menus(ui);
 
-    let mut pending: Option<Value> = None;
+    let mut pending: Option<(Value, Draft)> = None;
     let mut turn = 0u64;
     // Daftar topik berubah; dimuat ulang sekali setelah rentetan event reda.
     let mut stale: Option<tokio::time::Instant> = None;
@@ -469,9 +496,16 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
                 if let InboundEvent::Ready { upload: Some(upload), .. } = &event {
                     api.upload = upload.token.clone();
                 }
-                if let InboundEvent::Attached { chat_id } = &event {
-                    if let Some(frame) = pending.take() {
-                        let _ = ui.send(UiEvent::Opened(chat_id.clone()));
+                // Topik baru ditolak: pesannya dikembalikan, bukan menunggu topik lain.
+                if let InboundEvent::Error { detail, reason } = &event {
+                    if let Some((_, draft)) = pending.take() {
+                        let message = crate::view::gateway_error(detail.as_deref(), reason.as_deref());
+                        let _ = ui.send(UiEvent::SendFailed { chat_id: None, draft, message });
+                    }
+                }
+                if let InboundEvent::Attached { chat_id, temporary, .. } = &event {
+                    if let Some((frame, _)) = pending.take() {
+                        let _ = ui.send(UiEvent::Opened { chat_id: chat_id.clone(), temporary: *temporary });
                         send(&link, chat_id, frame, &mut turn)?;
                         stale = Some(soon());
                     }
@@ -544,7 +578,7 @@ async fn handle(
     link: &Connection,
     api: &Api,
     ui: &UnboundedSender<UiEvent>,
-    pending: &mut Option<Value>,
+    pending: &mut Option<(Value, Draft)>,
     turn: &mut u64,
 ) -> Result<()> {
     match cmd {
@@ -621,9 +655,10 @@ async fn handle(
                 let _ = ui.send(UiEvent::SendFailed { chat_id: Some(chat_id), draft, message: format!("{err:#}") });
             }
         }
-        Cmd::SendNew { draft, scope } => {
+        Cmd::SendNew { draft, scope, temporary } => {
+            let open = if temporary { OutboundEvent::NewTemporaryChat } else { OutboundEvent::NewChat { workspace_scope: scope } };
             let sent = match prepare(api, &draft).await {
-                Ok(frame) => link.send(OutboundEvent::NewChat { workspace_scope: scope }).map(|_| *pending = Some(frame)),
+                Ok(frame) => link.send(open).map(|_| *pending = Some((frame, draft.clone()))),
                 Err(err) => Err(err),
             };
             if let Err(err) = sent {
@@ -656,8 +691,47 @@ async fn handle(
                 let _ = ui.send(UiEvent::EditFailed { chat_id, source, text, message });
             }
         }
-        Cmd::Archive(key, on) => {
-            SessionOps::new(api.creds(), link).archive(&key, on).await?;
+        Cmd::Discard(chat_id) => link.send(OutboundEvent::DiscardTemporaryChat { chat_id })?,
+        Cmd::Recover { chat_id, id, action } => {
+            let payload = serde_json::json!({ "chat_id": chat_id, "recovery_id": id });
+            link.request(&format!("recovery.{action}"), payload, DEFAULT_TIMEOUT)
+                .await
+                .map_err(|err| recovery_error(&format!("{err:#}")))?;
+        }
+        Cmd::Preview { chat_id, path, temporary } => {
+            let result = if temporary {
+                let payload = serde_json::json!({ "chat_id": chat_id, "path": path });
+                link.request("temporary_chat.file_preview", payload, DEFAULT_TIMEOUT).await.map_err(|err| format!("{err:#}"))
+            } else {
+                api.preview(&chat_id, &path).await
+            };
+            let result = result.map_err(|err| preview_error(&err));
+            let _ = ui.send(UiEvent::Preview { path, result });
+        }
+        Cmd::ContextFiles(chat_id) => {
+            let key = history::encode_segment(&history::session_key(&chat_id));
+            let path = format!("/api/sessions/{key}/webui-thread?limit=40&direction=latest&include_model_requests=1");
+            let result = api.json(&path).await.map(|v| context_files(&v)).map_err(|err| format!("{err:#}"));
+            let _ = ui.send(UiEvent::ContextFiles { chat_id, result });
+        }
+        Cmd::DeleteMany(keys) => {
+            let ops = SessionOps::new(api.creds(), link);
+            let (mut done, mut scheduled, mut failed) = (Vec::new(), 0, None);
+            for key in keys {
+                match ops.delete(&key, &[]).await {
+                    Ok(left) if left.is_empty() => done.push(key),
+                    Ok(_) => scheduled += 1,
+                    Err(err) => {
+                        failed = Some(format!("{err:#}"));
+                        break;
+                    }
+                }
+            }
+            let _ = ui.send(UiEvent::DeletedMany { done, scheduled, failed });
+            api.sessions(ui).await;
+        }
+        Cmd::Archive(keys, on) => {
+            SessionOps::new(api.creds(), link).archive(&keys, on).await?;
             api.sessions(ui).await;
         }
         Cmd::Rename(key, title) => {
@@ -743,6 +817,40 @@ async fn handle(
     Ok(())
 }
 
+/// Isi peta terakhir, yang memuat isi berkas di atas dan terbesar lebih dulu.
+fn context_files(thread: &Value) -> Vec<ContextFile> {
+    let events = thread.get("events").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let nodes = events
+        .iter()
+        .rev()
+        .find_map(|e| e.pointer("/context_graph/nodes").or_else(|| e.pointer("/context_snapshot/graph/nodes"))?.as_array());
+    let mut files: Vec<ContextFile> =
+        nodes.into_iter().flatten().filter_map(|n| serde_json::from_value(n.clone()).ok()).collect();
+    files.sort_by(|a, b| {
+        (b.state == "loaded").cmp(&(a.state == "loaded")).then(b.tokens.cmp(&a.tokens)).then_with(|| a.name.cmp(&b.name))
+    });
+    files
+}
+
+fn preview_error(err: &str) -> String {
+    let known = [
+        ("404", "Berkasnya tidak ditemukan. Mungkin sudah dipindah atau dihapus, atau ini sebuah folder."),
+        ("403", "Berkas ini di luar folder yang boleh dibaca topik ini."),
+        ("413", "Berkasnya terlalu besar untuk ditampilkan di sini."),
+        ("415", "Jenis berkas ini tidak bisa ditampilkan di sini."),
+    ];
+    let hit = known.iter().find(|(code, _)| err.contains(&format!("(status {code})")));
+    hit.map_or_else(|| format!("Berkas gagal dibuka: {err}"), |(_, text)| text.to_string())
+}
+
+fn recovery_error(err: &str) -> anyhow::Error {
+    if err.contains("(status 409)") {
+        anyhow!("Keadaan tugas ini sudah berubah. Buka ulang topiknya untuk melihat yang terbaru.")
+    } else {
+        anyhow!("Tugas yang terputus gagal diproses: {err}")
+    }
+}
+
 /// Sebab penolakan jadwal yang dikenal ditulis dalam bahasa pengguna.
 fn edit_error(err: &str) -> String {
     let known = [
@@ -794,6 +902,19 @@ mod tests {
         assert_eq!(models.presets.len(), 2);
         assert_eq!(models.efforts[0], ("cepat".to_string(), vec!["low".to_string()]));
         assert_eq!(models.windows, vec![("cepat".to_string(), 9)]);
+    }
+
+    #[test]
+    fn context_files_come_from_the_last_request() {
+        let node = |name: &str, state: &str, tokens: i64| serde_json::json!({"path":name,"name":name,"state":state,"tokens":tokens});
+        let files = context_files(&serde_json::json!({"events": [
+            {"event":"model_request","context_graph":{"nodes":[node("lama","loaded",9)],"edges":[]}},
+            {"event":"model_request","context_graph":{"nodes":[node("c","discovered",0),node("a","loaded",5),node("b","loaded",70)],"edges":[]}},
+            {"event":"turn_end"}
+        ]}));
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["b", "a", "c"]);
+        assert!(context_files(&serde_json::json!({})).is_empty());
+        assert!(preview_error("file not found (status 404)").starts_with("Berkasnya tidak ditemukan"));
     }
 
     #[test]

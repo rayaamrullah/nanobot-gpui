@@ -13,6 +13,8 @@ pub(super) struct JobsPage {
     pub open: bool,
     pub jobs: Vec<Job>,
     pub loaded: bool,
+    /// Terisi kalau yang tampil kalender, bukan daftar.
+    pub month: Option<calendar::Month>,
     /// Jadwal yang rinciannya terbuka.
     pub selected: Option<String>,
     /// Hasil satu jalan yang sedang dibaca.
@@ -121,7 +123,10 @@ impl Shell {
     pub(super) fn on_jobs(&mut self, result: Result<Vec<Job>, String>) {
         self.jobs.loaded = true;
         match result {
-            Ok(list) => self.jobs.jobs = list,
+            Ok(list) => {
+                self.jobs.jobs = list;
+                self.refresh_calendar();
+            }
             Err(err) if self.jobs.open => self.error = Some(format!("Jadwal gagal dimuat: {err}")),
             Err(_) => {}
         }
@@ -172,7 +177,16 @@ impl Shell {
             .items_center()
             .justify_between()
             .gap_3()
-            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("Automations"))
+            .child(div().flex_1().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("Automations"))
+            .child({
+                let on = self.jobs.month.is_some();
+                Button::new("job-calendar")
+                    .ghost()
+                    .small()
+                    .icon(Icon::from(if on { IconName::List } else { IconName::CalendarDays }))
+                    .label(if on { "Daftar" } else { "Kalender" })
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_calendar(!on, cx)))
+            })
             .child(
                 Button::new("new-job")
                     .small()
@@ -188,7 +202,8 @@ impl Shell {
                 "Memuat jadwal"
             })
         });
-        let groups = Group::ALL.into_iter().filter_map(|group| {
+        let month = self.jobs.month.as_ref().map(|month| self.render_calendar(month, cx));
+        let groups = Group::ALL.into_iter().filter(|_| self.jobs.month.is_none()).filter_map(|group| {
             let rows: Vec<&Job> = list.iter().filter(|j| j.group() == group).collect();
             (!rows.is_empty()).then(|| {
                 div()
@@ -205,7 +220,7 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .child(column.child(head).children(error).children(empty).children(groups))
+            .child(column.child(head).children(error).children(empty).children(month).children(groups))
             .into_any_element()
     }
 
@@ -447,7 +462,7 @@ impl Shell {
                 .when(active > 0, |b| b.text_color(cx.theme().primary))
                 .tooltip("Tampilkan atau sembunyikan daftar subagent")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.tasks.open = !this.tasks.open;
+                    this.tasks.open = this.aside.take().is_some() || !this.tasks.open;
                     cx.notify();
                 }))
         })

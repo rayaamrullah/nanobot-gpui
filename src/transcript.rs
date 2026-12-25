@@ -35,6 +35,8 @@ pub struct Step {
     pub deleted: i64,
     pub diff: Option<String>,
     pub error: Option<String>,
+    /// Berkas yang dibaca atau ditulis langkah ini.
+    pub file: Option<String>,
     pub open: bool,
 }
 
@@ -370,6 +372,7 @@ impl Transcript {
                     deleted: 0,
                     diff: None,
                     error: None,
+                    file: None,
                     open: false,
                 });
             }
@@ -441,6 +444,7 @@ impl Transcript {
                 deleted: 0,
                 diff: None,
                 error: None,
+                file: None,
                 open: false,
             });
             (b, steps.items.len() - 1)
@@ -453,6 +457,11 @@ impl Transcript {
         let (index, step) = self.step(&event.call_id, &event.name);
         if let Some(summary) = activity::arg_summary(&event.arguments) {
             step.text = summary.lines().next().unwrap_or("").to_string();
+        }
+        if matches!(event.name.as_str(), "read_file" | "write_file" | "edit_file") {
+            if let Some(path) = event.arguments.get("path").and_then(|p| p.as_str()).filter(|p| !p.is_empty()) {
+                step.file = Some(path.to_string());
+            }
         }
         step.state = match event.phase.as_str() {
             "end" => StepState::Done,
@@ -470,6 +479,7 @@ impl Transcript {
         let (index, step) = self.step(&edit.call_id, &edit.tool);
         if !edit.path.is_empty() {
             step.text = edit.path.clone();
+            step.file = Some(edit.absolute_path.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| edit.path.clone()));
         }
         if edit.phase == "end" {
             step.added = edit.added;

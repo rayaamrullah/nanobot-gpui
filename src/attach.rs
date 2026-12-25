@@ -144,6 +144,11 @@ fn png(image: &image::DynamicImage) -> Result<Vec<u8>> {
 
 /// Versi kecil untuk ditampilkan. Gambar asli tidak disimpan di memori.
 pub fn thumbnail(bytes: &[u8]) -> Result<Vec<u8>> {
+    shrink(bytes, 640, 480)
+}
+
+/// PNG yang muat di dalam kotak ini.
+pub fn shrink(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_000);
@@ -151,7 +156,7 @@ pub fn thumbnail(bytes: &[u8]) -> Result<Vec<u8>> {
     limits.max_alloc = Some(256 * MB);
     reader.limits(limits);
     let image = reader.decode()?;
-    png(&if image.width() > 640 || image.height() > 480 { image.thumbnail(640, 480) } else { image })
+    png(&if image.width() > width || image.height() > height { image.thumbnail(width, height) } else { image })
 }
 
 /// Ukuran tampil PNG di dalam kotak, tanpa memperbesar. Dibaca dari kepala berkas.

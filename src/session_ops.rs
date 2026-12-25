@@ -151,8 +151,8 @@ pub fn sidebar_update_payload(state: &SidebarState) -> Value {
 }
 
 /// `sessions.archive` payload.
-pub fn archive_payload(session_key: &str, archived: bool) -> Value {
-    json!({ "keys": [session_key], "archived": archived })
+pub fn archive_payload(session_keys: &[String], archived: bool) -> Value {
+    json!({ "keys": session_keys, "archived": archived })
 }
 
 /// `session.delete` payload.
@@ -382,8 +382,8 @@ impl<'a, T: Transport> SessionOps<'a, T> {
 
     /// Archives live in the session store, not in the sidebar state: the gateway
     /// silently drops an `archived_keys` field sent through `sidebar.update`.
-    pub async fn archive(&self, session_key: &str, archived: bool) -> Result<()> {
-        mutate(self.transport, "sessions.archive", archive_payload(session_key, archived)).await?;
+    pub async fn archive(&self, session_keys: &[String], archived: bool) -> Result<()> {
+        mutate(self.transport, "sessions.archive", archive_payload(session_keys, archived)).await?;
         Ok(())
     }
 
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn archive_payload_names_the_session() {
         assert_eq!(
-            archive_payload("websocket:a", true),
+            archive_payload(&["websocket:a".to_string()], true),
             json!({"keys": ["websocket:a"], "archived": true})
         );
     }

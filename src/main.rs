@@ -6,6 +6,7 @@
 mod activity;
 mod attach;
 mod config;
+mod cron;
 mod diagram;
 mod find;
 mod gateway;

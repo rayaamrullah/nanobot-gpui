@@ -32,6 +32,9 @@ pub enum OutboundEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace_scope: Option<WorkspaceScope>,
     },
+    /// Milik koneksi ini saja; tidak pernah masuk riwayat.
+    NewTemporaryChat,
+    DiscardTemporaryChat { chat_id: String },
     Message {
         chat_id: String,
         content: String,
@@ -131,6 +134,23 @@ pub enum InboundEvent {
     Attached {
         #[serde(default)]
         chat_id: String,
+        #[serde(default)]
+        temporary: bool,
+        #[serde(default)]
+        recovery_state: Option<Recovery>,
+    },
+    GoalState {
+        #[serde(default)]
+        chat_id: String,
+        #[serde(default)]
+        goal_state: Goal,
+    },
+    /// Giliran yang terputus, misalnya karena gateway dimulai ulang.
+    RecoveryState {
+        #[serde(default)]
+        chat_id: String,
+        #[serde(flatten)]
+        state: Recovery,
     },
     UserMessage {
         #[serde(default)]
@@ -228,6 +248,8 @@ pub enum InboundEvent {
         latency_ms: Option<i64>,
         #[serde(default)]
         context_window_tokens: Option<i64>,
+        #[serde(default)]
+        goal_state: Option<Goal>,
     },
     Error {
         #[serde(default)]
@@ -274,6 +296,53 @@ pub struct Media {
     pub name: String,
     #[serde(default)]
     pub url: String,
+}
+
+/// Tujuan jangka panjang yang sedang dikejar agent di topik ini.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct Goal {
+    #[serde(default)]
+    pub active: bool,
+    /// `active` atau `blocked`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub ui_summary: String,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub recap: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct Recovery {
+    /// `resuming`, `awaiting_user`, `recovered`, atau `failed`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub recovery_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub can_continue: Option<bool>,
+    #[serde(default)]
+    pub failure_detail: Option<String>,
+    #[serde(default)]
+    pub reply_preserved: bool,
+}
+
+/// Berkas yang isinya, atau hanya tautannya, ada di konteks model.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ContextFile {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub name: String,
+    /// `loaded` atau `discovered`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub tokens: i64,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -460,6 +529,22 @@ mod tests {
         .unwrap();
         assert!(msg.contains(r#""type":"message""#));
         assert!(msg.contains(r#""webui":true"#));
+    }
+
+    #[test]
+    fn temporary_goal_and_recovery_frames_parse() {
+        assert_eq!(serde_json::to_string(&OutboundEvent::NewTemporaryChat).unwrap(), r#"{"type":"new_temporary_chat"}"#);
+        let attached = parse_inbound(
+            r#"{"event":"attached","chat_id":"c","recovery_state":{"status":"awaiting_user","recovery_id":"r","attempts":1}}"#,
+        );
+        let Ok(InboundEvent::Attached { temporary: false, recovery_state: Some(state), .. }) = attached else { panic!() };
+        assert_eq!((state.status.as_str(), state.can_continue), ("awaiting_user", None));
+        let state = parse_inbound(r#"{"event":"recovery_state","chat_id":"c","status":"failed","recovery_id":"r","can_continue":false}"#);
+        assert!(matches!(state, Ok(InboundEvent::RecoveryState { state, .. }) if state.can_continue == Some(false)));
+        let goal = parse_inbound(r#"{"event":"goal_state","chat_id":"c","goal_state":{"active":true,"status":"blocked","objective":"x"}}"#);
+        assert!(matches!(goal, Ok(InboundEvent::GoalState { goal_state, .. }) if goal_state.active && goal_state.objective == "x"));
+        assert!(matches!(parse_inbound(r#"{"event":"goal_state","chat_id":"c","goal_state":{"active":false}}"#),
+            Ok(InboundEvent::GoalState { goal_state, .. }) if !goal_state.active));
     }
 
     #[test]

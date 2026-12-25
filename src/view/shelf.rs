@@ -29,7 +29,7 @@ impl Shell {
     pub(super) fn restore(&mut self, key: &str, cx: &mut Context<Self>) {
         self.archived = None;
         self.error = None;
-        self.cmd(Cmd::Archive(key.to_string(), false));
+        self.cmd(Cmd::Archive(vec![key.to_string()], false));
         cx.notify();
     }
 

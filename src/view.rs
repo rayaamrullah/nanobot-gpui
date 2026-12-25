@@ -27,15 +27,20 @@ use crate::history::SessionSummary;
 use crate::look;
 use crate::session_ops::OwnedJob;
 use crate::menus::{self, MenuData, MenuItem, MenuKind};
-use crate::protocol::{InboundEvent, Media, WorkspaceScope};
+use crate::protocol::{Goal, InboundEvent, Media, Recovery, WorkspaceScope};
 use crate::transcript::{Block, Change, Step, StepState, Steps, Transcript};
 use crate::worker::{self, Cmd, Draft, Models, UiEvent};
 use crate::workspace::Choice;
 use crate::{FocusComposer, NewTopic, NextQuestion, PrevQuestion, SearchTopics, ToggleSidebar};
 
+mod aside;
+mod bulk;
+mod calendar;
 mod extras;
 mod panels;
 mod shelf;
+mod strips;
+use strips::Temporary;
 use panels::{JobsPage, Tasks};
 
 enum Link {
@@ -61,6 +66,8 @@ enum Dialog {
     Rename { key: String, input: Entity<InputState> },
     /// `jobs` terisi kalau gateway menahan penghapusan karena jadwal.
     Delete { key: String, title: SharedString, jobs: Vec<OwnedJob> },
+    /// Kunci dan judulnya; `skipped` percakapan yang tidak bisa dihapus.
+    DeleteMany { topics: Vec<(String, SharedString)>, skipped: usize },
     DeleteJob { id: String, name: SharedString },
     EditJob(extras::JobForm),
 }
@@ -74,6 +81,13 @@ pub struct Shell {
     sidebar: bool,
 
     current: Option<String>,
+    temporary: Temporary,
+    goal: Option<Goal>,
+    goal_open: bool,
+    recovery: Option<Recovery>,
+    aside: Option<aside::Aside>,
+    /// Kunci topik yang dicentang; `None` berarti tidak sedang memilih.
+    chosen: Option<Vec<String>>,
     /// Topik baru sudah dikirim tetapi gateway belum memberi nomor.
     opening: bool,
     loading: bool,
@@ -134,8 +148,8 @@ pub struct Shell {
     editing: Option<shelf::Editing>,
     /// Topik yang gilirannya dimulai dari sini dan belum selesai.
     awaiting: std::collections::HashSet<String>,
-    /// Kunci dan judul topik yang baru diarsipkan, untuk diurungkan.
-    archived: Option<(String, SharedString)>,
+    /// Kunci topik yang baru diarsipkan dan kalimatnya, untuk diurungkan.
+    archived: Option<(Vec<String>, SharedString)>,
     jobs: JobsPage,
     tasks: Tasks,
     dialog: Option<Dialog>,
@@ -258,6 +272,12 @@ impl Shell {
             editing: None,
             awaiting: Default::default(),
             archived: None,
+            temporary: Temporary::Off,
+            goal: None,
+            goal_open: false,
+            recovery: None,
+            aside: None,
+            chosen: None,
             jobs: JobsPage::default(),
             tasks: Tasks::default(),
             dialog: None,
@@ -285,7 +305,9 @@ impl Shell {
                     self.error = None;
                 }
                 self.opening = false;
-                if let Some(chat) = self.current.clone() {
+                if self.temporary == Temporary::Over {
+                    // Tidak ada yang bisa dibuka ulang.
+                } else if let Some(chat) = self.current.clone() {
                     self.reloading = true;
                     self.cmd(Cmd::Open(chat));
                 } else if let Ok(chat) = std::env::var("NANOBOT_GUI_OPEN") {
@@ -294,6 +316,9 @@ impl Shell {
             }
             UiEvent::Disconnected(reason) => {
                 self.link = Link::Offline(reason);
+                if self.temporary == Temporary::Live {
+                    self.temporary = Temporary::Over;
+                }
                 self.reloading = false;
                 self.opening = false;
                 self.working = false;
@@ -304,9 +329,11 @@ impl Shell {
                 self.sessions = list;
                 self.shelf = archived;
                 self.pinned = pinned;
+                self.prune_chosen();
                 self.rebuild_rows(cx);
             }
-            UiEvent::Opened(chat_id) => {
+            UiEvent::Opened { chat_id, temporary } => {
+                self.temporary = if temporary { Temporary::Live } else { Temporary::Off };
                 self.awaiting.insert(chat_id.clone());
                 self.current = Some(chat_id);
                 self.opening = false;
@@ -367,6 +394,9 @@ impl Shell {
                 self.shelf.retain(|s| s.key != key);
                 self.rebuild_rows(cx);
             }
+            UiEvent::DeletedMany { done, scheduled, failed } => self.on_deleted_many(done, scheduled, failed, window, cx),
+            UiEvent::Preview { path, result } => self.on_preview(&path, result, cx),
+            UiEvent::ContextFiles { chat_id, result } => self.on_context(&chat_id, result),
             UiEvent::DeleteBlocked { key, jobs } => {
                 let title = self.by_key(&key).map(|s| one_line(&s.title)).unwrap_or_default();
                 self.dialog = Some(Dialog::Delete { key, title, jobs });
@@ -495,6 +525,9 @@ impl Shell {
             | InboundEvent::MessageAccepted { chat_id, .. }
             | InboundEvent::SessionUpdated { chat_id, .. }
             | InboundEvent::SubagentTask { chat_id, .. }
+            | InboundEvent::Attached { chat_id, .. }
+            | InboundEvent::GoalState { chat_id, .. }
+            | InboundEvent::RecoveryState { chat_id, .. }
             | InboundEvent::TurnEnd { chat_id, .. } => Some(chat_id.as_str()),
             _ => None,
         };
@@ -518,8 +551,16 @@ impl Shell {
                     self.refresh_task_text(cx);
                 }
             }
-            InboundEvent::TurnEnd { .. } => {
+            InboundEvent::Attached { recovery_state: Some(state), .. } | InboundEvent::RecoveryState { state, .. } => {
+                self.set_recovery(state.clone());
+            }
+            InboundEvent::GoalState { goal_state, .. } => self.goal = Some(goal_state.clone()).filter(|g| g.active),
+            InboundEvent::TurnEnd { goal_state, .. } => {
                 self.working = false;
+                if let Some(goal) = goal_state {
+                    self.goal = Some(goal.clone()).filter(|g| g.active);
+                }
+                self.refresh_context();
                 if std::mem::take(&mut self.joined_midway) {
                     if let Some(chat) = self.current.clone() {
                         self.reloading = true;
@@ -528,7 +569,7 @@ impl Shell {
                 }
             }
             InboundEvent::Error { detail, reason } => {
-                if detail.as_deref() == Some("attachment_rejected") {
+                if detail.as_deref().is_some_and(|d| d == "attachment_rejected" || d.starts_with("temporary_chat_")) {
                     self.working = false;
                 }
                 self.error = Some(gateway_error(detail.as_deref(), reason.as_deref()));
@@ -620,6 +661,7 @@ impl Shell {
         self.shelf_open = false;
         self.thread = None;
         if self.current.as_deref() != Some(chat_id.as_str()) {
+            self.leave_chat();
             self.stop_edit(window, cx);
             self.quote = None;
             self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
@@ -652,6 +694,7 @@ impl Shell {
         }
         self.jobs.open = false;
         self.shelf_open = false;
+        self.leave_chat();
         self.stop_edit(window, cx);
         self.thread = None;
         self.quote = None;
@@ -681,6 +724,7 @@ impl Shell {
         self.close_search(window, cx);
         self.jobs.open = false;
         self.shelf_open = false;
+        self.leave_chat();
         self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
         self.stop_edit(window, cx);
         self.thread = None;
@@ -735,6 +779,10 @@ impl Shell {
         if !matches!(self.link, Link::Online) {
             self.error = Some(OFFLINE.into());
             cx.notify();
+            return;
+        }
+        if self.temporary == Temporary::Over {
+            // Penjelasannya sudah tampil di atas kotak pesan.
             return;
         }
         if self.editing.is_some() {
@@ -796,7 +844,7 @@ impl Shell {
             None => {
                 self.opening = true;
                 let scope = self.draft_changed.then(|| self.draft_scope.clone());
-                self.cmd(Cmd::SendNew { draft, scope });
+                self.cmd(Cmd::SendNew { draft, scope, temporary: self.is_temporary() });
             }
         }
         if !here {
@@ -1015,8 +1063,8 @@ impl Shell {
         if self.current.as_deref() == Some(session.chat_id.as_str()) {
             self.new_topic(&NewTopic, window, cx);
         }
-        self.archived = Some((key.clone(), title));
-        self.cmd(Cmd::Archive(key, true));
+        self.archived = Some((vec![key.clone()], format!("\"{title}\" diarsipkan").into()));
+        self.cmd(Cmd::Archive(vec![key], true));
         cx.notify();
     }
 
@@ -1070,6 +1118,10 @@ impl Shell {
                 let cmd = Cmd::Delete { key: key.clone(), jobs: jobs.iter().map(|j| j.id.clone()).collect() };
                 self.cmd(cmd);
             }
+            Some(Dialog::DeleteMany { topics, .. }) => {
+                let cmd = Cmd::DeleteMany(topics.iter().map(|(key, _)| key.clone()).collect());
+                self.cmd(cmd);
+            }
             Some(Dialog::EditJob(_)) => {
                 self.save_job(cx);
                 return;
@@ -1112,6 +1164,16 @@ impl Shell {
             menu.item(item("Lepas sematan", |this, s, _, _| this.cmd(Cmd::Pin(s.key.clone(), false))))
         } else {
             menu.item(item("Sematkan", |this, s, _, _| this.cmd(Cmd::Pin(s.key.clone(), true))))
+        };
+        let menu = if session.archived {
+            menu
+        } else {
+            menu.item(item("Pilih beberapa", |this, s, _, cx| {
+                this.sidebar = true;
+                if !this.chosen.as_ref().is_some_and(|c| c.contains(&s.key)) {
+                    this.toggle_chosen(&s.key, cx);
+                }
+            }))
         };
         let menu = menu.item(item("Ganti nama", |this, s, window, cx| this.ask_rename(s.key.clone(), window, cx)));
         // Gateway menolak mencabangkan dan menghapus percakapan aplikasi chat.
@@ -1184,6 +1246,9 @@ impl Shell {
                 let chat = session.chat_id.clone();
                 let key = session.key.clone();
                 let pinned = self.pinned.contains(&key);
+                let chosen = self.chosen.as_ref().map(|c| c.contains(&key));
+                let active = chosen.unwrap_or(active);
+                let row_key = key.clone();
                 let shell = cx.entity().downgrade();
                 let (hover, on, on_text) = (theme.sidebar_accent.opacity(0.55), theme.sidebar_accent, theme.sidebar_accent_foreground);
                 div()
@@ -1201,6 +1266,11 @@ impl Shell {
                             .cursor_pointer()
                             .when(active, |d| d.bg(on).text_color(on_text))
                             .when(!active, |d| d.hover(move |d| d.bg(hover)))
+                            .children(chosen.map(|on| {
+                                let icon = if on { IconName::SquareCheck } else { IconName::Square };
+                                let color = if on { theme.primary } else { theme.muted_foreground };
+                                div().flex_none().pr_2().child(Icon::from(icon).size_4().text_color(color))
+                            }))
                             .child(
                                 div()
                                     .flex_1()
@@ -1209,7 +1279,13 @@ impl Shell {
                                     .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                                     .child(one_line(&session.title)),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| this.open(chat.clone(), window, cx)))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                if this.chosen.is_some() || event.modifiers().control {
+                                    this.toggle_chosen(&row_key, cx);
+                                } else {
+                                    this.open(chat.clone(), window, cx);
+                                }
+                            }))
                             .when(scheduled, |d| {
                                 d.child(
                                     div()
@@ -1293,7 +1369,8 @@ impl Shell {
                         action("shelf", IconName::Archive, "Arsip", "")
                             .when(self.shelf_open, |d| d.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
                             .on_click(cx.listener(|this, _, _, cx| this.open_shelf(cx))),
-                    ),
+                    )
+                    .children(self.render_temporary_row(cx)),
             )
             .child(
                 uniform_list(
@@ -1306,6 +1383,7 @@ impl Shell {
                 .flex_1()
                 .pb_2(),
             )
+            .children(self.render_chosen(cx))
             .child(self.render_link(cx))
             .child(self.render_settings(cx))
     }
@@ -1417,6 +1495,12 @@ impl Shell {
                             .stream_fade(true)
                             .text_size(size)
                             .line_height(relative(1.65))
+                            .on_link_click({
+                                let shell = cx.entity().downgrade();
+                                move |url, _, window, cx| {
+                                    let _ = shell.update(cx, |this, cx| this.open_link(url, window, cx));
+                                }
+                            })
                             .code_block_actions(|code, _, _| {
                                 Clipboard::new("copy-code").tooltip("Salin kode").value(code.code())
                             }),
@@ -1681,6 +1765,21 @@ impl Shell {
                                 .child(div().text_color(theme.danger).child(format!("−{}", step.deleted))),
                         )
                     })
+                    .when(step.file.is_some() && step.state != StepState::Failed, |d| {
+                        let path = step.file.clone().unwrap_or_default();
+                        d.child(
+                            Button::new(("step-file", block * 10_000 + index))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::from(IconName::Eye))
+                                .tooltip("Lihat berkas")
+                                .accessibility_label("Lihat berkas")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.preview(path.clone(), window, cx);
+                                })),
+                        )
+                    })
                     .when(expandable, |d| {
                         let icon = if step.open { IconName::ChevronDown } else { IconName::ChevronRight };
                         d.cursor_pointer()
@@ -1899,6 +1998,17 @@ impl Shell {
                 .text_xs()
                 .when(full, |d| d.text_color(theme.danger))
                 .child(label)
+                .when(self.current.is_some() && !self.is_temporary(), |d| {
+                    let hover = theme.foreground;
+                    d.cursor_pointer().hover(move |d| d.text_color(hover)).on_click(cx.listener(|this, _, window, cx| {
+                        if matches!(this.aside, Some(aside::Aside::Context { .. })) {
+                            this.aside = None;
+                            cx.notify();
+                        } else {
+                            this.open_context(window, cx);
+                        }
+                    }))
+                })
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         });
         let clip = Button::new("attach")
@@ -1985,7 +2095,7 @@ impl Shell {
                             .gap_1()
                             .rounded(theme.radius)
                             .bg(theme.muted)
-                            .child(div().flex_1().min_w_0().truncate().child(format!("\"{title}\" diarsipkan")))
+                            .child(div().flex_1().min_w_0().truncate().child(title))
                             .child(Button::new("undo").ghost().small().label("Urungkan").on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.archived = None;
@@ -2005,6 +2115,7 @@ impl Shell {
                                     })),
                             )
                     }))
+                    .children(self.render_strips(cx))
                     .children(self.render_queue(cx))
                     .children(self.render_editing(cx))
                     .children(self.error.clone().map(|message| {
@@ -2059,6 +2170,11 @@ impl Shell {
                                 }
                             }))
                             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                if this.aside.take().is_some() {
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
                                 if !this.menu.is_empty() {
                                     this.menu.clear();
                                     cx.stop_propagation();
@@ -2091,6 +2207,9 @@ impl Shell {
                                         // Proyek dan aksesnya milik gateway, tidak bisa diubah dari sini.
                                         Some(name) => d.child(
                                             div().pl_2().text_xs().child(format!("Balasan hanya muncul di sini, tidak terkirim ke {name}")),
+                                        ),
+                                        None if self.is_temporary() => d.child(
+                                            div().px_2().text_color(theme.muted_foreground).child("Sementara, tidak disimpan"),
                                         ),
                                         None => d.child(project).child(access),
                                     })
@@ -2237,6 +2356,20 @@ impl Shell {
                 .child(head("Ganti nama topik".into()))
                 .child(div().mt_3().child(Input::new(input).aria_label("Nama topik"))),
             Dialog::EditJob(form) => self.render_job_form(form, cx),
+            Dialog::DeleteMany { topics, skipped } => div()
+                .child(head(format!("Hapus {} topik?", topics.len())))
+                .child(div().mt_2().text_color(theme.muted_foreground).child(
+                    "Seluruh isinya akan hilang dan tidak bisa dikembalikan. Topik yang masih punya jadwal akan dilewati.",
+                ))
+                .children(topics.iter().take(8).map(|(_, title)| div().mt_1p5().truncate().child(title.clone())))
+                .when(topics.len() > 8, |d| {
+                    d.child(div().mt_1p5().text_color(theme.muted_foreground).child(format!("dan {} lagi", topics.len() - 8)))
+                })
+                .when(*skipped > 0, |d| {
+                    d.child(div().mt_3().text_color(theme.muted_foreground).child(format!(
+                        "{skipped} percakapan dari aplikasi chat tidak ikut, karena hanya bisa diarsipkan."
+                    )))
+                }),
             Dialog::DeleteJob { name, .. } => div().child(head("Hapus jadwal ini?".into())).child(
                 div()
                     .mt_2()
@@ -2260,6 +2393,7 @@ impl Shell {
             Dialog::EditJob(form) => {
                 Button::new("dialog-ok").primary().label(if form.saving { "Menyimpan" } else { "Simpan" }).disabled(form.saving)
             }
+            Dialog::DeleteMany { topics, .. } => Button::new("dialog-ok").danger().label(format!("Hapus {} topik", topics.len())),
             Dialog::DeleteJob { .. } => Button::new("dialog-ok").danger().label("Hapus jadwal"),
             Dialog::Rename { input, .. } => Button::new("dialog-ok")
                 .primary()
@@ -2356,16 +2490,34 @@ impl Shell {
             let hint = |key: &'static str, text: &'static str| {
                 div().flex().gap_1p5().child(div().text_color(theme.primary).child(key)).child(text)
             };
+            let temporary = self.temporary == Temporary::Draft;
             return center()
                 .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(
-                    if self.current.is_some() { "Topik ini masih kosong" } else { "Mau mengerjakan apa?" },
+                    if temporary { "Obrolan sementara" } else if self.current.is_some() { "Topik ini masih kosong" } else { "Mau mengerjakan apa?" },
                 ))
-                .child(
+                .when(temporary, |d| {
+                    d.child(div().max_w(px(440.)).text_center().line_height(relative(1.5)).text_color(theme.muted_foreground).child(
+                        "Tidak disimpan ke riwayat, dan hilang begitu kamu pindah topik atau menutup aplikasi. Agent tidak bisa membuat jadwal, tujuan, atau subagent di sini.",
+                    ))
+                })
+                .when(!temporary, |d| d.child(
                     div().flex().flex_wrap().justify_center().gap_4().text_color(theme.muted_foreground)
                         .child(hint("/", "perintah"))
                         .child(hint("@", "topik dan aplikasi"))
                         .child(hint("$", "skill")),
-                )
+                ))
+                .when(self.current.is_none(), |d| {
+                    d.child(
+                        Button::new("temporary")
+                            .ghost()
+                            .small()
+                            .mt_2()
+                            .icon(Icon::from(IconName::MessageCircleDashed))
+                            .label(if temporary { "Jadikan topik biasa" } else { "Obrolan sementara" })
+                            .disabled(self.opening)
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_temporary(window, cx))),
+                    )
+                })
                 .into_any_element();
         }
         let shell = cx.entity();
@@ -2390,6 +2542,7 @@ impl Render for Shell {
         let floating = window.viewport_size().width < px(1080.);
         let title = match self.session().filter(|_| !self.on_page()) {
             Some(session) => one_line(&session.title),
+            None if self.is_temporary() && !self.on_page() => "Obrolan sementara".into(),
             None => SharedString::default(),
         };
         // Terkirim, tetapi belum ada langkah atau teks yang masuk.
@@ -2485,7 +2638,8 @@ impl Render for Shell {
                                     })
                                     .when(!self.on_page(), |d| d.child(self.render_composer(cx))),
                             )
-                            .when(self.tasks.open && !self.on_page() && !self.tasks.list.is_empty(), |d| {
+                            .when(!self.on_page(), |d| d.children(self.render_aside(floating, cx)))
+                            .when(self.tasks.open && self.aside.is_none() && !self.on_page() && !self.tasks.list.is_empty(), |d| {
                                 d.child(self.render_tasks(floating, cx))
                             }),
                     ),
@@ -2619,11 +2773,13 @@ fn duration(ms: i64) -> String {
     }
 }
 
-fn gateway_error(detail: Option<&str>, reason: Option<&str>) -> String {
+pub(crate) fn gateway_error(detail: Option<&str>, reason: Option<&str>) -> String {
     match reason {
         Some("chat_running") => "Tunggu giliran ini selesai sebelum mengubah akses.".into(),
         Some("project_locked") => "Proyek topik ini sudah terkunci. Buat topik baru untuk proyek lain.".into(),
         Some(why) if detail == Some("attachment_rejected") => format!("Lampiran ditolak gateway: {why}"),
+        _ if detail == Some("temporary_chat_command_rejected") => "Di obrolan sementara hanya /model dan /stop yang bisa dipakai.".into(),
+        _ if detail == Some("temporary_chat_unavailable") => "Obrolan sementara ini sudah tidak ada. Mulai topik baru.".into(),
         _ => format!("Gateway menolak permintaan: {}", detail.or(reason).unwrap_or("tanpa keterangan")),
     }
 }
