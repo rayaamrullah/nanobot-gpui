@@ -64,8 +64,8 @@ impl Shell {
                 .child(
                     Button::new(SharedString::from(format!("restore-{}", session.key)))
                         .small()
-                        .label("Kembalikan")
-                        .tooltip("Tampilkan lagi di daftar topik")
+                        .label(tr!("Kembalikan", "Restore"))
+                        .tooltip(tr!("Tampilkan lagi di daftar topik", "Show in the topic list again"))
                         .on_click(cx.listener(move |this, _, _, cx| this.restore(&key, cx))),
                 )
                 .when(session.channel.is_none(), |d| {
@@ -74,8 +74,8 @@ impl Shell {
                             .ghost()
                             .small()
                             .icon(Icon::from(IconName::Trash))
-                            .tooltip("Hapus permanen")
-                            .accessibility_label(format!("Hapus {}", one_line(&session.title)))
+                            .tooltip(tr!("Hapus permanen", "Delete permanently"))
+                            .accessibility_label(trf!("Hapus {}", "Delete {}", one_line(&session.title)))
                             .on_click(cx.listener(move |this, _, window, cx| this.ask_delete(delete.clone(), window, cx))),
                     )
                 })
@@ -97,11 +97,11 @@ impl Shell {
                     .pb_8()
                     .flex()
                     .flex_col()
-                    .child(div().pb_5().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("Arsip"))
+                    .child(div().pb_5().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(tr!("Arsip", "Archive")))
                     .children(self.error.clone().map(|message| div().pb_3().text_color(theme.danger).child(message)))
                     .when(self.shelf.is_empty(), |d| {
                         d.child(div().text_color(theme.muted_foreground).child(
-                            "Belum ada topik yang diarsipkan. Klik kanan sebuah topik, lalu pilih Arsipkan.",
+                            tr!("Belum ada topik yang diarsipkan. Klik kanan sebuah topik, lalu pilih Arsipkan.", "No archived topics yet. Right-click a topic, then choose Archive."),
                         ))
                     })
                     .children(rows),
@@ -155,9 +155,9 @@ impl Shell {
     pub(super) fn submit_edit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else { return };
         let refusal = if self.working {
-            Some("Agent masih bekerja di topik ini. Tunggu selesai atau hentikan dulu.")
+            Some(tr!("Agent masih bekerja di topik ini. Tunggu selesai atau hentikan dulu.", "The agent is still working in this topic. Wait for it to finish or stop it first."))
         } else if text.is_empty() && !editing.has_media {
-            Some("Pesannya kosong. Tulis sesuatu, atau batalkan suntingannya.")
+            Some(tr!("Pesannya kosong. Tulis sesuatu, atau batalkan suntingannya.", "The message is empty. Write something, or cancel the edit."))
         } else {
             edit_refusal(&text)
         };
@@ -196,8 +196,8 @@ impl Shell {
         let editing = self.editing.as_ref()?;
         let theme = cx.theme();
         let note = match editing.later {
-            0 => "Mengedit pesan. Balasannya akan diganti.".to_string(),
-            n => format!("Mengedit pesan. Balasannya dan {n} pesanmu sesudahnya akan dihapus."),
+            0 => tr!("Mengedit pesan. Balasannya akan diganti.", "Editing a message. Its reply will be replaced.").to_string(),
+            n => trf!("Mengedit pesan. Balasannya dan {n} pesanmu sesudahnya akan dihapus.", "Editing a message. Its reply and your later messages ({n}) will be deleted."),
         };
         Some(
             div()
@@ -216,7 +216,7 @@ impl Shell {
                     Button::new("cancel-edit")
                         .ghost()
                         .small()
-                        .label("Batal")
+                        .label(tr!("Batal", "Cancel"))
                         .on_click(cx.listener(|this, _, window, cx| this.stop_edit(window, cx))),
                 ),
         )
@@ -236,8 +236,8 @@ impl Shell {
             _ => None,
         });
         let body = match outcome {
-            Some("failed" | "interrupted") => "Agent berhenti sebelum selesai.".to_string(),
-            _ => answer.flatten().filter(|t| !t.is_empty()).unwrap_or_else(|| "Jawaban sudah siap.".into()),
+            Some("failed" | "interrupted") => tr!("Agent berhenti sebelum selesai.", "The agent stopped before finishing.").to_string(),
+            _ => answer.flatten().filter(|t| !t.is_empty()).unwrap_or_else(|| tr!("Jawaban sudah siap.", "The answer is ready.").into()),
         };
         let title = self
             .sessions
@@ -256,7 +256,7 @@ impl Shell {
     }
 
     pub(super) fn notify_failures(&self, new: &[crate::jobs::Job], window: &Window, cx: &mut Context<Self>) {
-        if window.is_window_active() {
+        if window.is_window_active() || self.owner.is_some() {
             return;
         }
         let failed = crate::jobs::new_failures(&self.jobs.jobs, new);
@@ -266,7 +266,7 @@ impl Shell {
         }
         cx.show_system_notification(SystemNotification {
             tag: JOBS_TAG.into(),
-            title: if names.len() == 1 { "Jadwal gagal".into() } else { format!("{} jadwal gagal", names.len()).into() },
+            title: if names.len() == 1 { tr!("Jadwal gagal", "Schedule failed").into() } else { trf!("{} jadwal gagal", "{} schedules failed", names.len()).into() },
             body: names.join(", ").into(),
             actions: Vec::new(),
         });

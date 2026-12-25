@@ -1,6 +1,7 @@
 //! Thread jaringan. UI tidak pernah menunggu HTTP atau WebSocket: ia mengirim
 //! [`Cmd`] dan menerima [`UiEvent`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -17,7 +18,8 @@ use crate::menus::{self, MenuData, References};
 use crate::protocol::{ContextFile, InboundEvent, Media, OutboundEvent, SubagentTask, WorkspaceScope};
 use crate::session_ops::{self, OwnedJob, SessionOps};
 use crate::workspace::{self, Choice};
-use crate::{config, settings};
+use crate::remote::{self, Server};
+use crate::settings;
 
 /// `api_token` berlaku 300 detik, jadi diganti sebelum itu.
 const TOKEN_TTL: Duration = Duration::from_secs(240);
@@ -82,6 +84,16 @@ pub enum Cmd {
     /// Jawaban agent dari satu jalan.
     JobResult { id: String, at: i64, trigger: bool },
     StopTask { chat_id: String, task_id: String },
+    Transcribe { id: String, wav: Vec<u8>, ms: u64 },
+    /// `chat_id` hanya alamat balasan; isinya tidak berubah.
+    Restart(Option<String>),
+    Shutdown,
+    CheckRelease,
+    Servers,
+    /// Pindah ke server tersimpan ini.
+    Join(String),
+    /// Kembali ke gateway di komputer ini.
+    Local,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,13 +103,17 @@ pub struct Models {
     /// Tingkat berpikir yang diterima tiap preset; kosong berarti tidak bisa diatur.
     pub efforts: Vec<(String, Vec<String>)>,
     pub windows: Vec<(String, i64)>,
+    /// Input suara: siap dipakai, batas detiknya, dan siapa yang mengubahnya jadi teks.
+    pub voice: bool,
+    pub voice_limit: u64,
+    pub voice_provider: String,
 }
 
 #[derive(Debug)]
 pub enum UiEvent {
     Connected,
     Disconnected(String),
-    Sessions { list: Vec<SessionSummary>, archived: Vec<SessionSummary>, pinned: Vec<String> },
+    Sessions { list: Vec<SessionSummary>, archived: Vec<SessionSummary>, pinned: Vec<String>, groups: Vec<Vec<String>> },
     Opened { chat_id: String, temporary: bool },
     History { chat_id: String, page: Page },
     /// `before` kursor yang diminta; `None` berarti gagal dimuat.
@@ -127,6 +143,11 @@ pub enum UiEvent {
     JobResult { id: String, at: i64, result: Result<String, String> },
     Tasks { chat_id: String, tasks: Vec<SubagentTask> },
     Error(String),
+    /// `Ok(None)` berarti yang terpasang sudah terbaru.
+    Release(Result<(String, Option<String>), String>),
+    Servers(Result<Vec<Server>, String>),
+    JoinFailed(String),
+    Switched,
 }
 
 #[derive(Debug)]
@@ -160,13 +181,20 @@ pub fn spawn() -> (UnboundedSender<Cmd>, UnboundedReceiver<UiEvent>) {
     (cmd_tx, ui_rx)
 }
 
+/// Sambungan sengaja diputus untuk pindah gateway.
+static SWITCHING: AtomicBool = AtomicBool::new(false);
+
 async fn run(mut cmds: UnboundedReceiver<Cmd>, ui: UnboundedSender<UiEvent>) {
     let mut wait = 1;
     loop {
         let started = Instant::now();
         let reason = match session(&mut cmds, &ui).await {
             Ok(true) => return,
-            Ok(false) => "Koneksi ke gateway terputus.".to_string(),
+            Ok(false) if SWITCHING.swap(false, Ordering::Relaxed) => {
+                wait = 1;
+                continue;
+            }
+            Ok(false) => tr!("Koneksi ke gateway terputus.", "The gateway connection dropped.").to_string(),
             Err(err) => format!("{err:#}"),
         };
         if ui.send(UiEvent::Disconnected(reason)).is_err() {
@@ -231,6 +259,7 @@ impl Api {
         match list {
             Ok(mut list) => {
                 let mut pinned = Vec::new();
+                let mut groups = Vec::new();
                 if let Ok(state) = state {
                     let titles = state.title_overrides();
                     for session in &mut list {
@@ -239,12 +268,13 @@ impl Api {
                         }
                     }
                     pinned = state.pinned_keys();
+                    groups = state.groups();
                 }
                 let (archived, list) = list.into_iter().partition(|s| s.archived);
-                let _ = ui.send(UiEvent::Sessions { list, archived, pinned });
+                let _ = ui.send(UiEvent::Sessions { list, archived, pinned, groups });
             }
             Err(err) => {
-                let _ = ui.send(UiEvent::Error(format!("Daftar topik gagal dimuat: {err:#}")));
+                let _ = ui.send(UiEvent::Error(trf!("Daftar topik gagal dimuat: {err:#}", "The topic list could not be loaded: {err:#}")));
             }
         }
     }
@@ -349,12 +379,12 @@ impl Api {
                 .body(bytes)
                 .send()
                 .await
-                .map_err(|err| anyhow!("{} gagal diunggah: {err}", file.name))?;
+                .map_err(|err| anyhow!(trf!("{} gagal diunggah: {err}", "{} could not be uploaded: {err}", file.name)))?;
             let status = reply.status();
             let body: Value = reply.json().await.unwrap_or_default();
             let Some(reference) = body.get("reference").and_then(Value::as_str) else {
                 let why = body.get("error").and_then(Value::as_str).map_or_else(|| status.to_string(), str::to_string);
-                return Err(anyhow!("{} ditolak gateway: {why}", file.name));
+                return Err(anyhow!(trf!("{} ditolak gateway: {why}", "The gateway rejected {}: {why}", file.name)));
             };
             out.push(serde_json::json!({ "reference": reference, "name": file.name }));
         }
@@ -372,7 +402,7 @@ impl Api {
     async fn fork(&self, link: &Connection, chat_id: &str, title: &str, last: Option<&str>, after: usize) -> Result<String> {
         let page = self.history(chat_id, None).await?;
         let index = fork_index(&page, last, after)
-            .ok_or_else(|| anyhow!("Isi topik sudah berubah. Buka ulang topiknya, lalu cabangkan lagi."))?;
+            .ok_or_else(|| anyhow!(tr!("Isi topik sudah berubah. Buka ulang topiknya, lalu cabangkan lagi.", "The topic has changed. Reopen it, then branch again.")))?;
         SessionOps::new(self.creds(), link).fork(&history::session_key(chat_id), index, title).await
     }
 }
@@ -417,6 +447,18 @@ fn fork_index(page: &Page, last: Option<&str>, after: usize) -> Option<usize> {
     Some(index)
 }
 
+/// Versi terpasang, dan versi baru kalau ada.
+fn release_from(value: &Value) -> Result<(String, Option<String>)> {
+    let text = |path: &str| value.pointer(path).and_then(Value::as_str).unwrap_or("").to_string();
+    let now = text("/releaseStatus/currentVersion");
+    match text("/releaseStatus/state").as_str() {
+        "available" => Ok((now, Some(text("/updateAvailable/latestVersion")))),
+        "current" | "ahead" | "waiting_stable" => Ok((now, None)),
+        "withdrawn" => Err(anyhow!(trf!("Rilis terbaru ditarik oleh pembuatnya. Yang terpasang: {now}.", "The latest release was withdrawn by its makers. Installed: {now}."))),
+        _ => Err(anyhow!(trf!("Daftar rilis nanobot tidak bisa dibuka. Yang terpasang: {now}.", "The nanobot release list could not be opened. Installed: {now}."))),
+    }
+}
+
 pub fn models_from(value: &Value) -> Models {
     let snapshot = settings::snapshot_from_json(value);
     let presets = value
@@ -444,22 +486,41 @@ pub fn models_from(value: &Value) -> Models {
         .collect();
     let windows =
         rows.iter().filter_map(|row| Some((named(row)?, row.get("context_window_tokens")?.as_i64()?))).collect();
-    Models { current: snapshot.model_preset, presets, efforts, windows }
+    let voice = |key: &str| value.pointer(&format!("/transcription/{key}"));
+    let on = |key: &str| voice(key).and_then(Value::as_bool).unwrap_or(false);
+    let provider = voice("provider").and_then(Value::as_str).unwrap_or("");
+    let label = voice("providers")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|r| r.get("name").and_then(Value::as_str) == Some(provider)))
+        .and_then(|r| r.get("label").and_then(Value::as_str))
+        .unwrap_or(provider);
+    Models {
+        current: snapshot.model_preset,
+        presets,
+        efforts,
+        windows,
+        voice: on("enabled") && on("provider_configured"),
+        voice_limit: voice("max_duration_sec").and_then(Value::as_u64).unwrap_or(120),
+        voice_provider: label.to_string(),
+    }
 }
 
 /// Satu koneksi, dari bootstrap sampai putus. `Ok(true)` berarti UI sudah tutup.
 async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent>) -> Result<bool> {
-    let (base, secret) = config::load()?;
+    let (base, secret) = remote::endpoint()?;
+    let away = remote::active();
     let boot = gateway::bootstrap(&base, &secret).await.map_err(|err| {
         let refused = err
             .chain()
             .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
             .any(|cause| cause.is_connect() || cause.is_request());
-        if refused {
+        if let (true, Some(server)) = (refused, &away) {
+            anyhow!(trf!("Sambungan ke \"{}\" terputus. Pilih \"Server nanobot\" di menu bawah untuk kembali ke komputer ini.", "The connection to \"{}\" dropped. Choose \"nanobot servers\" in the settings menu to return to this computer.", server.name))
+        } else if refused {
             let host = base.trim_start_matches("http://");
-            anyhow!("Tidak ada jawaban dari {host}. Nyalakan dengan perintah: nanobot gateway")
+            anyhow!(trf!("Tidak ada jawaban dari {host}. Nyalakan dengan perintah: nanobot gateway", "No answer from {host}. Start it with: nanobot gateway"))
         } else {
-            err.context("Gateway menolak sambungan")
+            err.context(tr!("Gateway menolak sambungan", "The gateway refused the connection"))
         }
     })?;
     let stream = gateway::connect(&gateway::build_ws_url(&boot, "nanobot-gpui")).await?;
@@ -519,6 +580,31 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
             }
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else { return Ok(true) };
+                match &cmd {
+                    // Sudah di komputer ini kalau sambungannya sempat putus sendiri.
+                    Cmd::Local if away.is_some() => {
+                        SWITCHING.store(true, Ordering::Relaxed);
+                        return Ok(false);
+                    }
+                    Cmd::Local => continue,
+                    Cmd::Join(id) => {
+                        // Terowongan SSH pertama bisa makan waktu.
+                        let joined = link.request("remote.connect", serde_json::json!({ "id": id }), Duration::from_secs(90)).await;
+                        match joined.and_then(|v| remote::launched(&v)) {
+                            Ok(server) => {
+                                remote::set(Some(server));
+                                let _ = ui.send(UiEvent::Switched);
+                                SWITCHING.store(true, Ordering::Relaxed);
+                                return Ok(false);
+                            }
+                            Err(err) => {
+                                let _ = ui.send(UiEvent::JoinFailed(format!("{err:#}")));
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 api.refresh().await;
                 if let Err(err) = handle(cmd, &link, &api, ui, &mut pending, &mut turn).await {
                     let _ = ui.send(UiEvent::Error(format!("{err:#}")));
@@ -546,6 +632,8 @@ async fn prepare(api: &Api, draft: &Draft) -> Result<Value> {
             frame[key] = value;
         }
     }
+    // Bahasa balasan perintah seperti /status.
+    frame["locale"] = crate::lang::code().into();
     if let Some(options) = &draft.options {
         frame["model_options"] = options.clone();
     }
@@ -582,6 +670,52 @@ async fn handle(
     turn: &mut u64,
 ) -> Result<()> {
     match cmd {
+        Cmd::Transcribe { id, wav, ms } => {
+            use base64::Engine;
+            let audio = base64::engine::general_purpose::STANDARD.encode(&wav);
+            link.send_json(serde_json::json!({
+                "type": "transcribe_audio",
+                "request_id": id,
+                "data_url": format!("data:audio/wav;base64,{audio}"),
+                "duration_ms": ms,
+            }))?;
+        }
+        Cmd::Restart(chat_id) => {
+            // Awalan ini membuat gateway tidak mencatatnya sebagai pesan.
+            link.send_json(serde_json::json!({
+                "type": "message",
+                "chat_id": chat_id.unwrap_or_else(|| turn_id(0)),
+                "content": "/restart",
+                "turn_id": format!("webui-system:{}", turn_id(0)),
+                "webui": true,
+            }))?;
+        }
+        Cmd::Shutdown => {
+            link.request("gateway.stop", serde_json::json!({}), DEFAULT_TIMEOUT)
+                .await
+                .map_err(|err| anyhow!(trf!("Gateway tidak jadi dimatikan: {err:#}", "The gateway was not shut down: {err:#}")))?;
+        }
+        Cmd::CheckRelease => {
+            let (http, url, token, ui) = (
+                api.http.clone(),
+                format!("{}/api/settings/version-check?channel_status=1", api.base.trim_end_matches('/')),
+                api.token.clone(),
+                ui.clone(),
+            );
+            tokio::spawn(async move {
+                let answer = async {
+                    let value: Value = http.get(url).bearer_auth(token).send().await?.error_for_status()?.json().await?;
+                    release_from(&value)
+                };
+                let _ = ui.send(UiEvent::Release(answer.await.map_err(|err| format!("{err:#}"))));
+            });
+        }
+        Cmd::Servers => {
+            let list = api.json("/api/remote-instances").await;
+            let _ = ui.send(UiEvent::Servers(list.map(|v| remote::servers(&v)).map_err(|err| format!("{err:#}"))));
+        }
+        // Ditangani sebelum sampai ke sini, karena memutus sambungan.
+        Cmd::Join(_) | Cmd::Local => {}
         Cmd::Open(chat_id) => {
             link.send(OutboundEvent::Attach { chat_id: chat_id.clone() })?;
             let (page, ()) = tokio::join!(api.history(&chat_id, None), api.tasks(&chat_id, ui));
@@ -636,7 +770,7 @@ async fn handle(
         }
         Cmd::OpenFile(media) => {
             let name = attach::display_name(&media.name).replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
-            let request = api.media(&media.url).ok_or_else(|| anyhow!("{name} sudah tidak ada di gateway."))?;
+            let request = api.media(&media.url).ok_or_else(|| anyhow!(trf!("{name} sudah tidak ada di gateway.", "{name} is no longer on the gateway.")))?;
             let bytes = request.send().await?.error_for_status()?.bytes().await?;
             // Satu folder per berkas, supaya nama yang sama tidak saling menimpa.
             let stamp = media.url.rsplit('/').nth(1).unwrap_or("berkas").to_string();
@@ -757,7 +891,7 @@ async fn handle(
         Cmd::Older { chat_id, before } => {
             let page = api.history(&chat_id, Some(&before)).await;
             if let Err(err) = &page {
-                let _ = ui.send(UiEvent::Error(format!("Pesan lama gagal dimuat: {err:#}")));
+                let _ = ui.send(UiEvent::Error(trf!("Pesan lama gagal dimuat: {err:#}", "Older messages could not be loaded: {err:#}")));
             }
             let _ = ui.send(UiEvent::Older { chat_id, before, page: page.ok() });
         }
@@ -811,7 +945,7 @@ async fn handle(
             let payload = serde_json::json!({ "session_key": history::session_key(&chat_id), "task_id": task_id });
             let result = link.request("subagent.cancel", payload, DEFAULT_TIMEOUT).await;
             api.tasks(&chat_id, ui).await;
-            result.map_err(|err| anyhow!("Subagent gagal dihentikan: {err:#}"))?;
+            result.map_err(|err| anyhow!(trf!("Subagent gagal dihentikan: {err:#}", "The subagent could not be stopped: {err:#}")))?;
         }
     }
     Ok(())
@@ -834,62 +968,70 @@ fn context_files(thread: &Value) -> Vec<ContextFile> {
 
 fn preview_error(err: &str) -> String {
     let known = [
-        ("404", "Berkasnya tidak ditemukan. Mungkin sudah dipindah atau dihapus, atau ini sebuah folder."),
-        ("403", "Berkas ini di luar folder yang boleh dibaca topik ini."),
-        ("413", "Berkasnya terlalu besar untuk ditampilkan di sini."),
-        ("415", "Jenis berkas ini tidak bisa ditampilkan di sini."),
+        ("404", tr!("Berkasnya tidak ditemukan. Mungkin sudah dipindah atau dihapus, atau ini sebuah folder.", "The file was not found. It may have been moved or deleted, or this is a folder.")),
+        ("403", tr!("Berkas ini di luar folder yang boleh dibaca topik ini.", "This file is outside the folders this topic may read.")),
+        ("413", tr!("Berkasnya terlalu besar untuk ditampilkan di sini.", "The file is too large to show here.")),
+        ("415", tr!("Jenis berkas ini tidak bisa ditampilkan di sini.", "This type of file cannot be shown here.")),
     ];
     let hit = known.iter().find(|(code, _)| err.contains(&format!("(status {code})")));
-    hit.map_or_else(|| format!("Berkas gagal dibuka: {err}"), |(_, text)| text.to_string())
+    hit.map_or_else(|| trf!("Berkas gagal dibuka: {err}", "The file could not be opened: {err}"), |(_, text)| text.to_string())
 }
 
 fn recovery_error(err: &str) -> anyhow::Error {
     if err.contains("(status 409)") {
-        anyhow!("Keadaan tugas ini sudah berubah. Buka ulang topiknya untuk melihat yang terbaru.")
+        anyhow!(tr!("Keadaan tugas ini sudah berubah. Buka ulang topiknya untuk melihat yang terbaru.", "This task has changed. Reopen the topic to see its latest state."))
     } else {
-        anyhow!("Tugas yang terputus gagal diproses: {err}")
+        anyhow!(trf!("Tugas yang terputus gagal diproses: {err}", "The interrupted task could not be handled: {err}"))
     }
 }
 
 /// Sebab penolakan jadwal yang dikenal ditulis dalam bahasa pengguna.
 fn edit_error(err: &str) -> String {
     let known = [
-        ("edit_special_message", "Pesan ini dibuat otomatis oleh nanobot, jadi tidak bisa diedit."),
-        ("edit_mentions_unsupported", "Pesan dengan sebutan @ tidak bisa diedit. Kirim sebagai pesan baru."),
-        ("edit_context_unsupported", "Pesan berisi kutipan tidak bisa diedit."),
-        ("edit_commands_unsupported", "Perintah tidak bisa diedit. Kirim sebagai pesan baru."),
-        ("edit_attachments_unavailable", "Lampiran pesan ini sudah tidak tersedia, jadi pesannya tidak bisa diedit."),
-        ("edit_plain_text_only", "Hanya pesan teks yang bisa diedit."),
-        ("edit_source_changed", "Isi topik sudah berubah. Buka ulang topiknya, lalu edit lagi."),
-        ("edit_text_too_large", "Teksnya terlalu panjang."),
-        ("edit_request_conflict", "Suntingan sebelumnya masih diproses. Coba lagi sebentar lagi."),
-        ("edit_session_busy", "Agent masih bekerja di topik ini. Tunggu selesai atau hentikan dulu."),
+        ("edit_special_message", tr!("Pesan ini dibuat otomatis oleh nanobot, jadi tidak bisa diedit.", "nanobot created this message automatically, so it cannot be edited.")),
+        ("edit_mentions_unsupported", tr!("Pesan dengan sebutan @ tidak bisa diedit. Kirim sebagai pesan baru.", "Messages with an @ mention cannot be edited. Send it as a new message.")),
+        ("edit_context_unsupported", tr!("Pesan berisi kutipan tidak bisa diedit.", "Messages with a quote cannot be edited.")),
+        ("edit_commands_unsupported", tr!("Perintah tidak bisa diedit. Kirim sebagai pesan baru.", "Commands cannot be edited. Send it as a new message.")),
+        ("edit_attachments_unavailable", tr!("Lampiran pesan ini sudah tidak tersedia, jadi pesannya tidak bisa diedit.", "This message's attachment is no longer available, so it cannot be edited.")),
+        ("edit_plain_text_only", tr!("Hanya pesan teks yang bisa diedit.", "Only text messages can be edited.")),
+        ("edit_source_changed", tr!("Isi topik sudah berubah. Buka ulang topiknya, lalu edit lagi.", "The topic has changed. Reopen it, then edit again.")),
+        ("edit_text_too_large", tr!("Teksnya terlalu panjang.", "The text is too long.")),
+        ("edit_request_conflict", tr!("Suntingan sebelumnya masih diproses. Coba lagi sebentar lagi.", "The previous edit is still being handled. Try again shortly.")),
+        ("edit_session_busy", tr!("Agent masih bekerja di topik ini. Tunggu selesai atau hentikan dulu.", "The agent is still working in this topic. Wait for it to finish or stop it first.")),
     ];
     known
         .iter()
         .find(|(code, _)| err.contains(code))
-        .map_or_else(|| format!("Gateway menolak suntingan: {err}"), |(_, text)| text.to_string())
+        .map_or_else(|| trf!("Gateway menolak suntingan: {err}", "The gateway rejected the edit: {err}"), |(_, text)| text.to_string())
 }
 
 fn refused(err: &str) -> anyhow::Error {
     if err.contains("(status 404)") {
-        anyhow!("Jadwal ini sudah tidak ada. Daftarnya sudah diperbarui.")
+        anyhow!(tr!("Jadwal ini sudah tidak ada. Daftarnya sudah diperbarui.", "This schedule no longer exists. The list has been refreshed."))
     } else if err.contains("automation is disabled") {
-        anyhow!("Jadwal ini sedang dijeda. Aktifkan dulu untuk menjalankannya.")
+        anyhow!(tr!("Jadwal ini sedang dijeda. Aktifkan dulu untuk menjalankannya.", "This schedule is paused. Turn it on to run it."))
     } else if err.contains("cron schedule") {
-        anyhow!("Pola waktunya tidak dikenali gateway. Periksa lagi lima bagiannya.")
+        anyhow!(tr!("Pola waktunya tidak dikenali gateway. Periksa lagi lima bagiannya.", "The gateway does not recognise that time pattern. Check its five parts again."))
     } else if err.contains("in the future") {
-        anyhow!("Waktunya sudah lewat.")
+        anyhow!(tr!("Waktunya sudah lewat.", "That time has already passed."))
     } else if err.contains("no linked chat") {
-        anyhow!("Jadwal ini tidak punya topik tujuan, jadi tidak bisa dijalankan dari sini.")
+        anyhow!(tr!("Jadwal ini tidak punya topik tujuan, jadi tidak bisa dijalankan dari sini.", "This schedule has no linked topic, so it cannot be run from here."))
     } else {
-        anyhow!("Gateway menolak perubahan jadwal: {err}")
+        anyhow!(trf!("Gateway menolak perubahan jadwal: {err}", "The gateway rejected the schedule change: {err}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_states_are_told_apart() {
+        let state = |s: &str| serde_json::json!({"releaseStatus":{"state":s,"currentVersion":"0.5.1"},"updateAvailable":{"latestVersion":"0.6.0"}});
+        assert_eq!(release_from(&state("available")).unwrap(), ("0.5.1".into(), Some("0.6.0".into())));
+        assert_eq!(release_from(&state("ahead")).unwrap(), ("0.5.1".into(), None));
+        assert!(release_from(&state("unavailable")).is_err());
+    }
 
     #[test]
     fn model_list_comes_from_the_gateway() {

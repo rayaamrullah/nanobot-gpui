@@ -77,7 +77,7 @@ impl Shell {
                         .ghost()
                         .xsmall()
                         .icon(Icon::from(IconName::X))
-                        .accessibility_label("Batalkan kutipan")
+                        .accessibility_label(tr!("Batalkan kutipan", "Remove quote"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.quote = None;
                             cx.notify();
@@ -110,7 +110,7 @@ impl Shell {
 
     pub(super) fn send_queued(&mut self, chat_id: &str, index: usize, cx: &mut Context<Self>) {
         if !matches!(self.link, Link::Online) {
-            self.error = Some(OFFLINE.into());
+            self.error = Some(offline().into());
             return;
         }
         let Some(queue) = self.queues.get_mut(chat_id).filter(|q| index < q.items.len()) else { return };
@@ -154,9 +154,9 @@ impl Shell {
         let theme = cx.theme();
         let queue = self.queues.get(self.current.as_deref()?).filter(|q| !q.items.is_empty())?;
         let note = if queue.held {
-            "Ditahan karena giliran tadi terhenti atau pengirimannya gagal"
+            tr!("Ditahan karena giliran tadi terhenti atau pengirimannya gagal", "On hold because the last turn stopped or sending failed")
         } else {
-            "Dikirim setelah giliran ini selesai"
+            tr!("Dikirim setelah giliran ini selesai", "Sent when this turn finishes")
         };
         Some(
             div()
@@ -170,10 +170,10 @@ impl Shell {
                     |(i, draft)| {
                         let extra = match (draft.files.len(), draft.quote.is_some()) {
                             (0, false) => None,
-                            (0, true) => Some("dengan kutipan".to_string()),
-                            (n, _) => Some(format!("{n} lampiran")),
+                            (0, true) => Some(tr!("dengan kutipan", "with a quote").to_string()),
+                            (n, _) => Some(crate::lang::count(trf!("{n} lampiran", "{n} attachments"))),
                         };
-                        let text = if draft.text.is_empty() { "(lampiran)".into() } else { one_line(&draft.text) };
+                        let text = if draft.text.is_empty() { tr!("(lampiran)", "(attachment)").into() } else { one_line(&draft.text) };
                         div()
                             .h(px(30.))
                             .pl_2()
@@ -187,8 +187,8 @@ impl Shell {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::from(IconName::ArrowUp))
-                                    .tooltip("Kirim sekarang tanpa menunggu")
-                                    .accessibility_label("Kirim sekarang")
+                                    .tooltip(tr!("Kirim sekarang tanpa menunggu", "Send now without waiting"))
+                                    .accessibility_label(tr!("Kirim sekarang", "Send now"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(chat) = this.current.clone() {
                                             this.send_queued(&chat, i, cx);
@@ -200,8 +200,8 @@ impl Shell {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::from(IconName::Pencil))
-                                    .tooltip("Edit di kotak pesan")
-                                    .accessibility_label("Edit pesan antrean")
+                                    .tooltip(tr!("Edit di kotak pesan", "Edit in the message box"))
+                                    .accessibility_label(tr!("Edit pesan antrean", "Edit queued message"))
                                     .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(i, window, cx))),
                             )
                             .child(
@@ -209,8 +209,8 @@ impl Shell {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::from(IconName::X))
-                                    .tooltip("Buang dari antrean")
-                                    .accessibility_label("Buang dari antrean")
+                                    .tooltip(tr!("Buang dari antrean", "Remove from queue"))
+                                    .accessibility_label(tr!("Buang dari antrean", "Remove from queue"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(chat) = this.current.clone() {
                                             if let Some(queue) = this.queues.get_mut(&chat).filter(|q| i < q.items.len()) {
@@ -260,8 +260,8 @@ impl Shell {
                         .ghost()
                         .small()
                         .icon(Icon::from(IconName::ChevronUp))
-                        .tooltip("Pesanmu sebelumnya (Alt ↑)")
-                        .accessibility_label("Ke pesanmu sebelumnya")
+                        .tooltip(tr!("Pesanmu sebelumnya (Alt ↑)", "Your previous message (Alt ↑)"))
+                        .accessibility_label(tr!("Ke pesanmu sebelumnya", "Go to your previous message"))
                         .on_click(cx.listener(|this, _, _, cx| this.jump(false, cx))),
                 )
                 .child(
@@ -269,8 +269,8 @@ impl Shell {
                         .ghost()
                         .small()
                         .icon(Icon::from(IconName::ChevronDown))
-                        .tooltip("Pesanmu berikutnya (Alt ↓)")
-                        .accessibility_label("Ke pesanmu berikutnya")
+                        .tooltip(tr!("Pesanmu berikutnya (Alt ↓)", "Your next message (Alt ↓)"))
+                        .accessibility_label(tr!("Ke pesanmu berikutnya", "Go to your next message"))
                         .on_click(cx.listener(|this, _, _, cx| this.jump(true, cx))),
                 )
         })
@@ -282,7 +282,7 @@ impl Shell {
         let mut next = prefs::get(cx);
         change(&mut next);
         if let Err(err) = prefs::save(next, cx) {
-            self.error = Some(format!("Setelan tampilan tidak tersimpan: {err}"));
+            self.error = Some(trf!("Setelan tampilan tidak tersimpan: {err}", "Display settings were not saved: {err}"));
         }
         look::apply(Some(window), cx);
         self.rebuild_rows(cx);
@@ -290,49 +290,72 @@ impl Shell {
         cx.refresh_windows();
     }
 
+    pub(super) fn open_webui(&mut self, cx: &mut Context<Self>) {
+        // Hanya alamatnya; kata sandi tetap diisi sendiri di sana.
+        match crate::config::load() {
+            Ok((base, _)) => cx.open_url(&base),
+            Err(err) => self.error = Some(format!("{err:#}")),
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_settings(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let shell = cx.entity().downgrade();
+        let offline = !matches!(self.link, Link::Online);
         div().flex_none().px_2().py_2().border_t_1().border_color(theme.sidebar_border).flex().child(
             Button::new("settings")
                 .ghost()
                 .small()
                 .text_color(theme.muted_foreground)
                 .icon(Icon::from(IconName::Settings2))
-                .label("Tampilan dan WebUI")
-                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
+                .label(tr!("Setelan", "Settings"))
+                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, window, cx| {
                     let now = prefs::get(cx);
-                    let item = |label: &str, on: bool, change: fn(&mut Prefs, f32), value: f32| {
+                    let item = {
                         let shell = shell.clone();
-                        PopupMenuItem::new(label.to_string()).checked(on).on_click(move |_, window, cx| {
-                            let _ = shell.update(cx, |this, cx| this.set_prefs(|p| change(p, value), window, cx));
-                        })
+                        move |label: &str, on: bool, change: fn(&mut Prefs, f32), value: f32| {
+                            let shell = shell.clone();
+                            PopupMenuItem::new(label.to_string()).checked(on).on_click(move |_, window, cx| {
+                                let _ = shell.update(cx, |this, cx| this.set_prefs(|p| change(p, value), window, cx));
+                            })
+                        }
                     };
-                    menu = menu
-                        .label("Tema")
-                        .item(item("Ikut Windows", now.theme == Look::System, |p, _| p.theme = Look::System, 0.))
-                        .item(item("Terang", now.theme == Look::Light, |p, _| p.theme = Look::Light, 0.))
-                        .item(item("Gelap", now.theme == Look::Dark, |p, _| p.theme = Look::Dark, 0.))
-                        .separator()
-                        .label("Ukuran teks percakapan");
-                    for (label, size) in prefs::SIZES {
-                        menu = menu.item(item(label, now.text == size, |p, size| p.text = size, size));
-                    }
+                    let (themes, sizes, languages) = (item.clone(), item.clone(), item.clone());
+                    let (theme, text, english) = (now.theme, now.text, now.english);
+                    let host = {
+                        let shell = shell.clone();
+                        move |label: &str, dialog: fn() -> Dialog, disabled: bool| {
+                            let shell = shell.clone();
+                            PopupMenuItem::new(label.to_string()).disabled(disabled).on_click(move |_, window, cx| {
+                                let _ = shell.update(cx, |this, cx| this.ask_host(dialog(), window, cx));
+                            })
+                        }
+                    };
                     let shell = shell.clone();
-                    menu.separator()
-                        .item(item("Kelompokkan topik per proyek", now.by_project, |p, _| p.by_project = !p.by_project, 0.))
+                    menu.submenu(tr!("Tema", "Theme"), window, cx, move |menu, _, _| {
+                        menu.item(themes(tr!("Ikut Windows", "Match Windows"), theme == Look::System, |p, _| p.theme = Look::System, 0.))
+                            .item(themes(tr!("Terang", "Light"), theme == Look::Light, |p, _| p.theme = Look::Light, 0.))
+                            .item(themes(tr!("Gelap", "Dark"), theme == Look::Dark, |p, _| p.theme = Look::Dark, 0.))
+                    })
+                        .submenu(tr!("Ukuran teks percakapan", "Conversation text size"), window, cx, move |menu, _, _| {
+                            prefs::sizes().into_iter().fold(menu, |menu, (label, size)| {
+                                menu.item(sizes(label, text == size, |p, size| p.text = size, size))
+                            })
+                        })
+                        .submenu(tr!("Bahasa", "Language"), window, cx, move |menu, _, _| {
+                            menu.item(languages("Bahasa Indonesia", !english, |p, _| p.english = false, 0.))
+                                .item(languages("English", english, |p, _| p.english = true, 0.))
+                        })
+                        .item(item(tr!("Kelompokkan topik per proyek", "Group topics by project"), now.by_project, |p, _| p.by_project = !p.by_project, 0.))
                         .separator()
-                        .item(PopupMenuItem::new("Buka WebUI di browser").on_click(move |_, _, cx| {
-                            // Hanya alamatnya; kata sandi tetap diisi sendiri di sana.
-                            match crate::config::load() {
-                                Ok((base, _)) => cx.open_url(&base),
-                                Err(err) => {
-                                    let _ = shell.update(cx, |this, cx| {
-                                        this.error = Some(format!("{err:#}"));
-                                        cx.notify();
-                                    });
-                                }
-                            }
+                        .item(host(tr!("Server nanobot", "nanobot servers"), || Dialog::Servers(Servers::Loading), false))
+                        .item(host(tr!("Cek versi baru", "Check for updates"), || Dialog::Release(Release::Checking), offline))
+                        .item(host(tr!("Mulai ulang nanobot", "Restart nanobot"), || Dialog::Host { off: false }, offline))
+                        .item(host(tr!("Matikan nanobot", "Shut down nanobot"), || Dialog::Host { off: true }, offline))
+                        .separator()
+                        .item(PopupMenuItem::new(tr!("Buka WebUI di browser", "Open WebUI in browser")).on_click(move |_, _, cx| {
+                            let _ = shell.update(cx, |this, cx| this.open_webui(cx));
                         }))
                 }),
         )
@@ -348,9 +371,9 @@ impl Shell {
             state.update(cx, |s, cx| s.insert(text, window, cx));
             state
         };
-        let name = input(job.name.clone(), "Nama jadwal", window, cx);
-        let when = input(kind.text(&job.schedule), "Waktu", window, cx);
-        let message = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9).placeholder("Perintah untuk agent"));
+        let name = input(job.name.clone(), tr!("Nama jadwal", "Schedule name"), window, cx);
+        let when = input(kind.text(&job.schedule), tr!("Waktu", "Time"), window, cx);
+        let message = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 9).placeholder(tr!("Perintah untuk agent", "Instructions for the agent")));
         message.update(cx, |s, cx| s.insert(job.payload.message.clone().unwrap_or_default(), window, cx));
         name.update(cx, |s, cx| s.focus(window, cx));
         self._dialog_sub = Some(cx.subscribe_in(&when, window, |_, _, event: &InputEvent, _, cx| {
@@ -391,7 +414,7 @@ impl Shell {
             return;
         }
         let Some(job) = self.jobs.jobs.iter().find(|j| j.id == form.id) else {
-            form.error = Some("Jadwal ini sudah tidak ada.".into());
+            form.error = Some(tr!("Jadwal ini sudah tidak ada.", "This schedule no longer exists.").into());
             cx.notify();
             return;
         };
@@ -437,18 +460,18 @@ impl Shell {
         let theme = cx.theme();
         let label = |text: &'static str| div().pt_3().pb_1().text_xs().text_color(theme.muted_foreground).child(text);
         let body = div()
-            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Edit jadwal"))
-            .child(label("Nama"))
-            .child(Input::new(&form.name).aria_label("Nama jadwal"));
+            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(tr!("Edit jadwal", "Edit schedule")))
+            .child(label(tr!("Nama", "Name")))
+            .child(Input::new(&form.name).aria_label(tr!("Nama jadwal", "Schedule name")));
         let body = if form.trigger {
             body.child(div().pt_3().text_color(theme.muted_foreground).child(
-                "Jadwal ini dijalankan perintah dari luar, jadi hanya namanya yang bisa diubah.",
+                tr!("Jadwal ini dijalankan perintah dari luar, jadi hanya namanya yang bisa diubah.", "This schedule is run by an outside command, so only its name can be changed."),
             ))
         } else {
             let hint = match form.kind {
-                Kind::Every => "Jumlah menit, misalnya 30",
-                Kind::Cron => "Menit jam tanggal bulan hari, misalnya 0 8 * * 1-5",
-                Kind::At => "Tanggal dan jam, misalnya 2026-12-31 08:00",
+                Kind::Every => tr!("Jumlah menit, misalnya 30", "Number of minutes, for example 30"),
+                Kind::Cron => tr!("Menit jam tanggal bulan hari, misalnya 0 8 * * 1-5", "Minute hour day month weekday, for example 0 8 * * 1-5"),
+                Kind::At => tr!("Tanggal dan jam, misalnya 2026-12-31 08:00", "Date and time, for example 2026-12-31 08:00"),
             };
             let text = form.when.read(cx).value();
             let reading = jobs::schedule_from(form.kind, &text, form.tz.as_deref(), chrono::Local::now());
@@ -457,15 +480,15 @@ impl Shell {
                 Err(_) if text.trim().is_empty() => (hint.to_string(), false),
                 Err(why) => (why.to_string(), true),
             };
-            body.child(label("Perintah"))
-                .child(Textarea::new(&form.message).aria_label("Perintah"))
-                .child(label("Waktu"))
-                .child(div().flex().gap_1().pb_2().children(Kind::ALL.into_iter().enumerate().map(|(i, (kind, name))| {
+            body.child(label(tr!("Perintah", "Instructions")))
+                .child(Textarea::new(&form.message).aria_label(tr!("Perintah", "Instructions")))
+                .child(label(tr!("Waktu", "Time")))
+                .child(div().flex().gap_1().pb_2().children(Kind::all().into_iter().enumerate().map(|(i, (kind, name))| {
                     let button = Button::new(("job-kind", i)).small().label(name);
                     let button = if form.kind == kind { button } else { button.ghost() };
                     button.on_click(cx.listener(move |this, _, window, cx| this.pick_kind(kind, window, cx)))
                 })))
-                .child(Input::new(&form.when).aria_label("Waktu"))
+                .child(Input::new(&form.when).aria_label(tr!("Waktu", "Time")))
                 .child(
                     div()
                         .pt_1p5()
@@ -558,8 +581,8 @@ impl Shell {
                 .into_any_element(),
             Block::Steps(steps) => {
                 let label = match steps.tool_count() {
-                    0 => "Penalaran".to_string(),
-                    n => format!("{n} langkah"),
+                    0 => tr!("Penalaran", "Reasoning").to_string(),
+                    n => crate::lang::count(trf!("{n} langkah", "{n} steps")),
                 };
                 let icon = if steps.open { IconName::ChevronDown } else { IconName::ChevronRight };
                 div()
@@ -626,7 +649,7 @@ impl Shell {
                                 .ghost()
                                 .small()
                                 .icon(Icon::from(IconName::ArrowLeft))
-                                .label("Kembali ke topik")
+                                .label(tr!("Kembali ke topik", "Back to topic"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.thread = None;
                                     cx.notify();
@@ -635,9 +658,9 @@ impl Shell {
                     )
                     .child(div().pt_3().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(thread.title.clone()))
                     .children(thread.error.clone().map(|err| {
-                        div().pt_3().text_color(theme.danger).child(format!("Percakapan subagent gagal dimuat: {err}"))
+                        div().pt_3().text_color(theme.danger).child(trf!("Percakapan subagent gagal dimuat: {err}", "The subagent conversation could not be loaded: {err}"))
                     }))
-                    .when(!thread.loaded, |d| d.child(muted("Memuat percakapan".into())))
+                    .when(!thread.loaded, |d| d.child(muted(tr!("Memuat percakapan", "Loading conversation").into())))
                     .children(blocks),
             )
             .into_any_element()
@@ -648,14 +671,14 @@ impl Shell {
 fn changes(job: &jobs::Job, kind: Kind, name: &str, message: &str, when: &str) -> Result<serde_json::Value, &'static str> {
     let mut values = serde_json::Map::new();
     if name.is_empty() {
-        return Err("Namanya belum diisi.");
+        return Err(tr!("Namanya belum diisi.", "Enter a name."));
     }
     if name != job.name.trim() {
         values.insert("name".into(), name.into());
     }
     if !job.is_trigger() {
         if message.is_empty() {
-            return Err("Perintahnya belum diisi.");
+            return Err(tr!("Perintahnya belum diisi.", "Enter the instructions."));
         }
         if message != job.payload.message.as_deref().unwrap_or("").trim() {
             values.insert("message".into(), message.into());

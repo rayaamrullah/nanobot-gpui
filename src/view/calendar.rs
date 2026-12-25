@@ -5,10 +5,30 @@ use chrono::{Datelike, Days, Local, Months, NaiveDate};
 use super::*;
 use crate::cron::{self, Calendar, Slot};
 
-const MONTHS: [&str; 12] =
-    ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
-const WEEK: [&str; 7] = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"];
-const DAYS: [&str; 7] = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"];
+fn months() -> [&'static str; 12] {
+    if crate::lang::english() {
+        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    } else {
+        ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+    }
+}
+
+/// Mulai dari hari Senin.
+fn week() -> [&'static str; 7] {
+    if crate::lang::english() {
+        ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    } else {
+        ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+    }
+}
+
+fn days() -> [&'static str; 7] {
+    if crate::lang::english() {
+        ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    } else {
+        ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+    }
+}
 
 pub(super) struct Month {
     /// Tanggal mana pun di bulan yang tampil.
@@ -107,7 +127,7 @@ impl Shell {
                         })
                 }))
                 .when(more > 0, |d| {
-                    d.child(div().text_xs().line_height(px(17.)).text_color(theme.muted_foreground).child(format!("{} lagi", more + 1)))
+                    d.child(div().text_xs().line_height(px(17.)).text_color(theme.muted_foreground).child(trf!("{} lagi", "{} more", more + 1)))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(month) = &mut this.jobs.month {
@@ -132,16 +152,16 @@ impl Shell {
                             .flex_1()
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{} {}", MONTHS[month.of.month0() as usize], month.of.year())),
+                            .child(format!("{} {}", months()[month.of.month0() as usize], month.of.year())),
                     )
-                    .child(Button::new("month-today").ghost().small().label("Hari ini").on_click(
+                    .child(Button::new("month-today").ghost().small().label(tr!("Hari ini", "Today")).on_click(
                         cx.listener(|this, _, _, cx| this.turn_month(0, cx)),
                     ))
-                    .child(step("month-prev", IconName::ChevronLeft, "Bulan sebelumnya", -1))
-                    .child(step("month-next", IconName::ChevronRight, "Bulan berikutnya", 1)),
+                    .child(step("month-prev", IconName::ChevronLeft, tr!("Bulan sebelumnya", "Previous month"), -1))
+                    .child(step("month-next", IconName::ChevronRight, tr!("Bulan berikutnya", "Next month"), 1)),
             )
             .child(div().flex().pb_1().text_xs().text_color(theme.muted_foreground).children(
-                WEEK.iter().map(|name| div().flex_1().px_1p5().child(*name)),
+                week().iter().map(|name| div().flex_1().px_1p5().child(*name)),
             ))
             .children((0..weeks).map(|w| {
                 div().flex().children((0..7).map(|d| cell(from + Days::new((w * 7 + d) as u64))))
@@ -155,28 +175,28 @@ impl Shell {
                     .font_weight(FontWeight::MEDIUM)
                     .child(format!(
                         "{}, {} {}",
-                        DAYS[day.weekday().num_days_from_monday() as usize],
+                        days()[day.weekday().num_days_from_monday() as usize],
                         day.day(),
-                        MONTHS[day.month0() as usize]
+                        months()[day.month0() as usize]
                     )),
             )
             .when(chosen.is_empty(), |d| {
                 d.child(div().text_color(theme.muted_foreground).child(if day < today {
-                    "Tidak ada catatan jalan. Gateway hanya menyimpan beberapa jalan terakhir tiap jadwal."
+                    tr!("Tidak ada catatan jalan. Gateway hanya menyimpan beberapa jalan terakhir tiap jadwal.", "No runs recorded. The gateway keeps only the last few runs of each schedule.")
                 } else {
-                    "Tidak ada jadwal."
+                    tr!("Tidak ada jadwal.", "No schedules.")
                 }))
             })
             .children(chosen.iter().enumerate().map(|(i, slot)| {
                 let (id, hover) = (slot.job.clone(), theme.muted.opacity(0.6));
                 let state = match slot.status.as_deref() {
-                    Some("ok") => "Berhasil",
-                    Some("error") => "Gagal",
-                    Some("skipped") => "Dilewati",
-                    Some(_) => "Sudah jalan",
-                    None => "Akan jalan",
+                    Some("ok") => tr!("Berhasil", "Succeeded"),
+                    Some("error") => tr!("Gagal", "Failed"),
+                    Some("skipped") => tr!("Dilewati", "Skipped"),
+                    Some(_) => tr!("Sudah jalan", "Already ran"),
+                    None => tr!("Akan jalan", "Upcoming"),
                 };
-                let detail = if slot.count > 1 { format!("{state} · {} kali", slot.count) } else { state.to_string() };
+                let detail = if slot.count > 1 { trf!("{state} · {} kali", "{state} · {}×", slot.count) } else { state.to_string() };
                 div()
                     .id(("slot", i))
                     .h(px(32.))
@@ -198,7 +218,7 @@ impl Shell {
             }))
             .child(
                 div().pt_4().text_xs().text_color(theme.muted_foreground).child(
-                    "Jam memakai waktu komputer ini. Jadwal bawaan nanobot tidak ditampilkan.",
+                    tr!("Jam memakai waktu komputer ini. Jadwal bawaan nanobot tidak ditampilkan.", "Times use this computer's clock. Schedules built into nanobot are not shown."),
                 ),
             )
     }

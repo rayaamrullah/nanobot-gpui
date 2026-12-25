@@ -93,7 +93,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [(Kind, &str); 3] = [(Kind::Every, "Tiap sekian menit"), (Kind::Cron, "Hari dan jam"), (Kind::At, "Sekali")];
+    pub fn all() -> [(Kind, &'static str); 3] {
+        [
+            (Kind::Every, tr!("Tiap sekian menit", "Every few minutes")),
+            (Kind::Cron, tr!("Hari dan jam", "Days and times")),
+            (Kind::At, tr!("Sekali", "Once")),
+        ]
+    }
 
     pub fn of(schedule: &Schedule) -> Self {
         match schedule.kind.as_str() {
@@ -128,19 +134,19 @@ pub fn schedule_from(kind: Kind, text: &str, tz: Option<&str>, now: DateTime<Loc
     let text = text.trim();
     match kind {
         Kind::Every => {
-            let minutes: f64 = text.replace(',', ".").parse().map_err(|_| "Tulis jumlah menitnya, misalnya 30.")?;
+            let minutes: f64 = text.replace(',', ".").parse().map_err(|_| tr!("Tulis jumlah menitnya, misalnya 30.", "Enter the number of minutes, for example 30."))?;
             let ms = (minutes * 60_000.).round();
             if !(1000. ..=3.2e13).contains(&ms) {
-                return Err("Jumlah menitnya harus lebih dari nol.");
+                return Err(tr!("Jumlah menitnya harus lebih dari nol.", "The number of minutes must be greater than zero."));
             }
-            Ok((serde_json::json!({ "kind": "every", "every_ms": ms as i64 }), format!("Setiap {}", span(ms as i64))))
+            Ok((serde_json::json!({ "kind": "every", "every_ms": ms as i64 }), trf!("Setiap {}", "Every {}", span(ms as i64))))
         }
         Kind::Cron => {
             let expr = text.split_whitespace().collect::<Vec<_>>().join(" ");
             if !matches!(expr.split(' ').count(), 5 | 6) {
-                return Err("Butuh lima bagian: menit jam tanggal bulan hari. Contoh: 0 8 * * 1-5");
+                return Err(tr!("Butuh lima bagian: menit jam tanggal bulan hari. Contoh: 0 8 * * 1-5", "Five parts are needed: minute hour day month weekday. Example: 0 8 * * 1-5"));
             }
-            let sentence = cron(&expr).unwrap_or_else(|| "Pola khusus, akan diperiksa gateway saat disimpan".into());
+            let sentence = cron(&expr).unwrap_or_else(|| tr!("Pola khusus, akan diperiksa gateway saat disimpan", "Custom pattern, checked by the gateway when saved").into());
             let mut value = serde_json::json!({ "kind": "cron", "expr": expr });
             if let Some(tz) = tz.filter(|tz| !tz.is_empty()) {
                 value["tz"] = tz.into();
@@ -151,12 +157,12 @@ pub fn schedule_from(kind: Kind, text: &str, tz: Option<&str>, now: DateTime<Loc
             let at = chrono::NaiveDateTime::parse_from_str(&text.replace('.', ":"), "%Y-%m-%d %H:%M")
                 .ok()
                 .and_then(|at| Local.from_local_datetime(&at).earliest())
-                .ok_or("Tulis tanggal dan jamnya seperti 2026-12-31 08:00.")?;
+                .ok_or(tr!("Tulis tanggal dan jamnya seperti 2026-12-31 08:00.", "Enter the date and time like 2026-12-31 08:00."))?;
             if at <= now {
-                return Err("Waktunya sudah lewat.");
+                return Err(tr!("Waktunya sudah lewat.", "That time has already passed."));
             }
             let ms = at.timestamp_millis();
-            Ok((serde_json::json!({ "kind": "at", "at_ms": ms }), format!("Sekali, {}", moment(ms, now))))
+            Ok((serde_json::json!({ "kind": "at", "at_ms": ms }), trf!("Sekali, {}", "Once, {}", moment(ms, now))))
         }
     }
 }
@@ -174,10 +180,10 @@ impl Group {
 
     pub fn title(self) -> &'static str {
         match self {
-            Group::Failed => "Gagal terakhir kali",
-            Group::Active => "Aktif",
-            Group::Paused => "Dijeda",
-            Group::System => "Bawaan nanobot",
+            Group::Failed => tr!("Gagal terakhir kali", "Failed last time"),
+            Group::Active => tr!("Aktif", "Active"),
+            Group::Paused => tr!("Dijeda", "Paused"),
+            Group::System => tr!("Bawaan nanobot", "Built into nanobot"),
         }
     }
 }
@@ -218,12 +224,12 @@ impl Job {
 
     pub fn when(&self) -> String {
         if self.is_trigger() {
-            return "Dijalankan lewat perintah".into();
+            return tr!("Dijalankan lewat perintah", "Run by a command").into();
         }
         let s = &self.schedule;
         match s.kind.as_str() {
-            "at" => s.at_ms.map_or_else(|| "Sekali".into(), |ms| format!("Sekali, {}", moment(ms, Local::now()))),
-            "every" => format!("Setiap {}", span(s.every_ms.unwrap_or(0))),
+            "at" => s.at_ms.map_or_else(|| tr!("Sekali", "Once").into(), |ms| trf!("Sekali, {}", "Once, {}", moment(ms, Local::now()))),
+            "every" => trf!("Setiap {}", "Every {}", span(s.every_ms.unwrap_or(0))),
             _ => {
                 let expr = s.expr.as_deref().unwrap_or("").trim();
                 cron(expr).unwrap_or_else(|| format!("Cron {expr}"))
@@ -243,8 +249,22 @@ pub fn parse(value: &Value) -> Vec<Job> {
     jobs
 }
 
-const DAYS: [&str; 7] = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+/// Mulai dari hari Minggu.
+fn days() -> [&'static str; 7] {
+    if crate::lang::english() {
+        ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    } else {
+        ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"]
+    }
+}
+
+fn months() -> [&'static str; 12] {
+    if crate::lang::english() {
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    } else {
+        ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+    }
+}
 
 /// Pola yang lazim jadi kalimat. Selain itu `None`, dan ekspresinya ditampilkan apa adanya.
 fn cron(expr: &str) -> Option<String> {
@@ -257,32 +277,32 @@ fn cron(expr: &str) -> Option<String> {
     let any_day = day == "*" && week == "*";
     if any_day && hour == "*" {
         if minute == "*" {
-            return Some("Setiap menit".into());
+            return Some(tr!("Setiap menit", "Every minute").into());
         }
         if let Some(n) = every(minute) {
-            return Some(format!("Setiap {n} menit"));
+            return Some(trf!("Setiap {n} menit", "Every {n} min"));
         }
         let m: u32 = minute.parse().ok().filter(|m| *m < 60)?;
-        return Some(if m == 0 { "Setiap jam".into() } else { format!("Setiap jam di menit {m}") });
+        return Some(if m == 0 { tr!("Setiap jam", "Every hour").into() } else { trf!("Setiap jam di menit {m}", "Every hour at minute {m}") });
     }
     let m: u32 = minute.parse().ok().filter(|m| *m < 60)?;
     if let (true, Some(n)) = (any_day, every(hour)) {
-        return Some(if m == 0 { format!("Setiap {n} jam") } else { format!("Setiap {n} jam di menit {m}") });
+        return Some(if m == 0 { trf!("Setiap {n} jam", "Every {n} hr") } else { trf!("Setiap {n} jam di menit {m}", "Every {n} hr at minute {m}") });
     }
     let hours = hour
         .split(',')
-        .map(|h| h.parse::<u32>().ok().filter(|h| *h < 24).map(|h| format!("{h:02}.{m:02}")))
+        .map(|h| h.parse::<u32>().ok().filter(|h| *h < 24).map(|h| if crate::lang::english() { format!("{h:02}:{m:02}") } else { format!("{h:02}.{m:02}") }))
         .collect::<Option<Vec<_>>>()?;
     let hours = join(&hours);
     if any_day {
-        return Some(format!("Setiap hari {hours}"));
+        return Some(trf!("Setiap hari {hours}", "Every day at {hours}"));
     }
     if day == "*" {
-        return Some(format!("Setiap {} {hours}", weekdays(week)?));
+        return Some(trf!("Setiap {} {hours}", "Every {} at {hours}", weekdays(week)?));
     }
     if week == "*" {
         let day: u32 = day.parse().ok().filter(|d| (1..=31).contains(d))?;
-        return Some(format!("Tanggal {day} tiap bulan {hours}"));
+        return Some(trf!("Tanggal {day} tiap bulan {hours}", "Day {day} of every month at {hours}"));
     }
     None
 }
@@ -294,41 +314,41 @@ fn weekdays(field: &str) -> Option<String> {
         (at <= 7).then_some(at % 7)
     };
     if let Some((from, to)) = field.split_once('-') {
-        return Some(format!("{} sampai {}", DAYS[index(from)?], DAYS[index(to)?]));
+        return Some(trf!("{} sampai {}", "{} to {}", days()[index(from)?], days()[index(to)?]));
     }
-    Some(join(&field.split(',').map(|d| Some(DAYS[index(d)?].to_string())).collect::<Option<Vec<_>>>()?))
+    Some(join(&field.split(',').map(|d| Some(days()[index(d)?].to_string())).collect::<Option<Vec<_>>>()?))
 }
 
 fn join(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),
-        [rest @ .., last] => format!("{} dan {last}", rest.join(", ")),
+        [rest @ .., last] => trf!("{} dan {last}", "{} and {last}", rest.join(", ")),
     }
 }
 
 fn span(ms: i64) -> String {
     let minutes = ms / 60_000;
     match minutes {
-        0 => format!("{} detik", ms / 1000),
-        m if m % 1440 == 0 => format!("{} hari", m / 1440),
-        m if m % 60 == 0 => format!("{} jam", m / 60),
-        m => format!("{m} menit"),
+        0 => trf!("{} detik", "{} sec", ms / 1000),
+        m if m % 1440 == 0 => trf!("{} hari", "{} days", m / 1440),
+        m if m % 60 == 0 => trf!("{} jam", "{} hr", m / 60),
+        m => trf!("{m} menit", "{m} min"),
     }
 }
 
 /// Waktu setempat, sependek mungkin tanpa jadi rancu.
 pub fn moment(ms: i64, now: DateTime<Local>) -> String {
     let Some(at) = Local.timestamp_millis_opt(ms).single() else { return String::new() };
-    let clock = at.format("%H.%M");
-    let days = (at.date_naive() - now.date_naive()).num_days();
-    match days {
-        0 => format!("hari ini {clock}"),
-        1 => format!("besok {clock}"),
-        -1 => format!("kemarin {clock}"),
-        2..=6 => format!("{} {clock}", DAYS[at.weekday().num_days_from_sunday() as usize]),
+    let clock = at.format(tr!("%H.%M", "%H:%M"));
+    let gap = (at.date_naive() - now.date_naive()).num_days();
+    match gap {
+        0 => trf!("hari ini {clock}", "today {clock}"),
+        1 => trf!("besok {clock}", "tomorrow {clock}"),
+        -1 => trf!("kemarin {clock}", "yesterday {clock}"),
+        2..=6 => format!("{} {clock}", days()[at.weekday().num_days_from_sunday() as usize]),
         _ => {
-            let date = format!("{} {}", at.day(), MONTHS[at.month0() as usize]);
+            let date = format!("{} {}", at.day(), months()[at.month0() as usize]);
             if at.year() != now.year() {
                 format!("{date} {} {clock}", at.year())
             } else {

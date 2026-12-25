@@ -71,7 +71,7 @@ pub async fn run(http: &reqwest::Client, base: &str, token: &str, query: &str, i
             .send()
             .await?;
         if !reply.status().is_success() {
-            return Err(anyhow!("gateway menjawab {}", reply.status()));
+            return Err(anyhow!(trf!("gateway menjawab {}", "the gateway answered {}", reply.status())));
         }
         let reply: Value = reply.json().await?;
         if let Some(items) = reply.get("matches").and_then(Value::as_array) {

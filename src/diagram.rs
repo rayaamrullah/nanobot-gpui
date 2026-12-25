@@ -131,11 +131,11 @@ fn render(source: &SharedString, window: &mut Window, cx: &mut App) -> AnyElemen
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::from(gpui_kit::assets::IconName::ExternalLink))
-                                .tooltip("Buka sebagai gambar besar")
-                                .accessibility_label("Buka sebagai gambar besar")
+                                .tooltip(tr!("Buka sebagai gambar besar", "Open as a large image"))
+                                .accessibility_label(tr!("Buka sebagai gambar besar", "Open as a large image"))
                                 .on_click(move |_, _, cx| open_large(open.clone(), cx)),
                         )
-                        .child(Clipboard::new("copy-diagram").tooltip("Salin kode mermaid").value(copy)),
+                        .child(Clipboard::new("copy-diagram").tooltip(tr!("Salin kode mermaid", "Copy mermaid code")).value(copy)),
                 )
                 .into_any_element()
         }
@@ -150,8 +150,8 @@ fn render(source: &SharedString, window: &mut Window, cx: &mut App) -> AnyElemen
                     .justify_between()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Diagram ini tidak bisa digambar, jadi kodenya yang ditampilkan.")
-                    .child(Clipboard::new("copy-diagram").tooltip("Salin kode mermaid").value(source.clone())),
+                    .child(tr!("Diagram ini tidak bisa digambar, jadi kodenya yang ditampilkan.", "This diagram could not be drawn, so its code is shown instead."))
+                    .child(Clipboard::new("copy-diagram").tooltip(tr!("Salin kode mermaid", "Copy mermaid code")).value(source.clone())),
             )
             .child(div().font_family(theme.mono_font_family.clone()).text_size(theme.mono_font_size).child(source.clone()))
             .into_any_element(),
@@ -163,7 +163,7 @@ fn render(source: &SharedString, window: &mut Window, cx: &mut App) -> AnyElemen
             .gap_2()
             .text_color(theme.muted_foreground)
             .child(Spinner::new().small())
-            .child("Menggambar diagram")
+            .child(tr!("Menggambar diagram", "Drawing diagram"))
             .into_any_element(),
     }
 }

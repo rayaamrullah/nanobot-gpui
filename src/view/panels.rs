@@ -66,23 +66,23 @@ pub(super) fn is_active(task: &SubagentTask) -> bool {
 
 fn state_label(task: &SubagentTask) -> &'static str {
     match task.state.as_str() {
-        "queued" => "Menunggu giliran",
-        "running" => "Berjalan",
-        "stopping" => "Sedang dihentikan",
-        "done" if task.partial => "Selesai sebagian",
-        "done" => "Selesai",
-        "incomplete" => "Belum tuntas",
-        "cancelled" => "Dihentikan",
-        "interrupted" => "Terputus",
-        "error" => "Gagal",
-        _ => "Tidak diketahui",
+        "queued" => tr!("Menunggu giliran", "Queued"),
+        "running" => tr!("Berjalan", "Running"),
+        "stopping" => tr!("Sedang dihentikan", "Stopping"),
+        "done" if task.partial => tr!("Selesai sebagian", "Partly done"),
+        "done" => tr!("Selesai", "Done"),
+        "incomplete" => tr!("Belum tuntas", "Incomplete"),
+        "cancelled" => tr!("Dihentikan", "Stopped"),
+        "interrupted" => tr!("Terputus", "Interrupted"),
+        "error" => tr!("Gagal", "Failed"),
+        _ => tr!("Tidak diketahui", "Unknown"),
     }
 }
 
 /// Gateway hanya mengirim kode untuk galat yang dikenalnya.
 fn reason(err: &str) -> &str {
     match err {
-        "connection" => "sambungan ke model terputus.",
+        "connection" => tr!("sambungan ke model terputus.", "the connection to the model dropped."),
         other => other,
     }
 }
@@ -101,6 +101,7 @@ impl Shell {
 
     /// Dipanggil tiap detik; tidak melakukan apa-apa kalau tidak ada yang berubah.
     pub(super) fn tick(&mut self, count: u64, cx: &mut Context<Self>) {
+        self.tick_voice(cx);
         if !matches!(self.link, Link::Online) {
             return;
         }
@@ -112,7 +113,7 @@ impl Shell {
             if count % if pending { 3 } else { 20 } == 0 {
                 self.cmd(Cmd::Jobs);
             }
-        } else if count % 300 == 0 {
+        } else if count % 300 == 0 && self.owner.is_none() {
             // Supaya jadwal yang gagal ketahuan juga saat halamannya tertutup.
             self.cmd(Cmd::Jobs);
         } else if self.tasks.active() > 0 {
@@ -127,7 +128,7 @@ impl Shell {
                 self.jobs.jobs = list;
                 self.refresh_calendar();
             }
-            Err(err) if self.jobs.open => self.error = Some(format!("Jadwal gagal dimuat: {err}")),
+            Err(err) if self.jobs.open => self.error = Some(trf!("Jadwal gagal dimuat: {err}", "Schedules could not be loaded: {err}")),
             Err(_) => {}
         }
     }
@@ -135,7 +136,7 @@ impl Shell {
     pub(super) fn on_job_result(&mut self, id: String, at: i64, result: Result<String, String>, cx: &mut Context<Self>) {
         if self.jobs.run.as_ref() == Some(&(id, at)) {
             self.jobs.result = Some(result.map(|text| {
-                let text = if text.trim().is_empty() { "Tidak ada jawaban yang tersimpan.".to_string() } else { text };
+                let text = if text.trim().is_empty() { tr!("Tidak ada jawaban yang tersimpan.", "No answer was saved.").to_string() } else { text };
                 cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true))
             }));
         }
@@ -164,7 +165,7 @@ impl Shell {
     fn draft_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_topic(&NewTopic, window, cx);
         if self.composer.read(cx).value().trim().is_empty() {
-            self.composer.update(cx, |s, cx| s.insert("Buatkan jadwal: ".to_string(), window, cx));
+            self.composer.update(cx, |s, cx| s.insert(tr!("Buatkan jadwal: ", "Create a schedule: ").to_string(), window, cx));
         }
     }
 
@@ -184,22 +185,22 @@ impl Shell {
                     .ghost()
                     .small()
                     .icon(Icon::from(if on { IconName::List } else { IconName::CalendarDays }))
-                    .label(if on { "Daftar" } else { "Kalender" })
+                    .label(if on { tr!("Daftar", "List") } else { tr!("Kalender", "Calendar") })
                     .on_click(cx.listener(move |this, _, _, cx| this.show_calendar(!on, cx)))
             })
             .child(
                 Button::new("new-job")
                     .small()
-                    .label("Buat lewat chat")
-                    .tooltip("Buka topik baru untuk meminta agent membuat jadwal")
+                    .label(tr!("Buat lewat chat", "Create in chat"))
+                    .tooltip(tr!("Buka topik baru untuk meminta agent membuat jadwal", "Open a new topic to ask the agent for a schedule"))
                     .on_click(cx.listener(|this, _, window, cx| this.draft_job(window, cx))),
             );
         let error = self.error.clone().map(|message| div().pt_3().text_color(theme.danger).child(message));
         let empty = list.is_empty().then(|| {
             div().pt_6().text_color(theme.muted_foreground).child(if self.jobs.loaded {
-                "Belum ada jadwal. Minta agent membuatnya lewat chat, misalnya \"ingatkan aku tiap Senin jam 8\"."
+                tr!("Belum ada jadwal. Minta agent membuatnya lewat chat, misalnya \"ingatkan aku tiap Senin jam 8\".", "No schedules yet. Ask the agent for one in chat, for example \"remind me every Monday at 8\".")
             } else {
-                "Memuat jadwal"
+                tr!("Memuat jadwal", "Loading schedules")
             })
         });
         let month = self.jobs.month.as_ref().map(|month| self.render_calendar(month, cx));
@@ -230,7 +231,7 @@ impl Shell {
         let now = chrono::Local::now();
         let hover = theme.muted.opacity(0.6);
         let next = if job.state.pending {
-            "Sedang berjalan".to_string()
+            tr!("Sedang berjalan", "Running now").to_string()
         } else if !job.enabled {
             String::new()
         } else {
@@ -277,7 +278,7 @@ impl Shell {
                             Switch::new(SharedString::from(format!("job-on-{}", job.id)))
                                 .checked(job.enabled)
                                 .small()
-                                .accessibility_label(format!("Aktifkan {}", job.name))
+                                .accessibility_label(trf!("Aktifkan {}", "Turn on {}", job.name))
                                 .on_click(cx.listener(move |this, on: &bool, _, cx| {
                                     this.error = None;
                                     if let Some(job) = this.jobs.jobs.iter_mut().find(|j| j.id == id) {
@@ -299,8 +300,8 @@ impl Shell {
         let label = |text: &'static str| div().pt_3().pb_1().text_xs().text_color(theme.muted_foreground).child(text);
         let topic = job.session_key().and_then(|key| self.sessions.iter().find(|s| s.key == key));
         let place = match (&topic, &job.origin) {
-            (None, Some(origin)) if origin.channel != "websocket" => Some(format!("Dikirim ke {}", origin.channel)),
-            (None, Some(_)) => Some("Topiknya diarsipkan atau sudah dihapus".into()),
+            (None, Some(origin)) if origin.channel != "websocket" => Some(trf!("Dikirim ke {}", "Sent to {}", origin.channel)),
+            (None, Some(_)) => Some(tr!("Topiknya diarsipkan atau sudah dihapus", "Its topic is archived or deleted").into()),
             _ => None,
         };
         let message = job.payload.message.as_deref().map(str::trim).filter(|m| !m.is_empty());
@@ -309,18 +310,18 @@ impl Shell {
             .pl_6()
             .pb_4()
             .children(job.state.last_error.as_ref().filter(|_| job.failed()).map(|err| {
-                div().pt_1().text_color(theme.danger).child(format!("Terakhir gagal: {}", reason(err)))
+                div().pt_1().text_color(theme.danger).child(trf!("Terakhir gagal: {}", "Last failure: {}", reason(err)))
             }))
             .children(message.map(|text| {
-                div().child(label("Perintah")).child(
+                div().child(label(tr!("Perintah", "Instructions"))).child(
                     div().id("job-message").max_h(px(180.)).overflow_y_scroll().line_height(relative(1.5)).child(text.to_string()),
                 )
             }))
             .children(job.schedule.tz.as_ref().filter(|_| job.schedule.kind == "cron").map(|tz| {
-                div().child(label("Zona waktu")).child(tz.clone())
+                div().child(label(tr!("Zona waktu", "Time zone"))).child(tz.clone())
             }))
             .when(!job.state.run_history.is_empty(), |d| {
-                d.child(label("Riwayat terakhir"))
+                d.child(label(tr!("Riwayat terakhir", "Recent runs")))
                     .children(job.state.run_history.iter().rev().map(|run| self.render_run(job, run, now, cx)))
             })
             .when(job.delete_after_run && !job.protected, |d| {
@@ -328,7 +329,7 @@ impl Shell {
                     div()
                         .pt_3()
                         .text_color(theme.muted_foreground)
-                        .child("Sekali jalan: jadwal ini terhapus setelah dijalankan, termasuk lewat tombol di bawah."),
+                        .child(tr!("Sekali jalan: jadwal ini terhapus setelah dijalankan, termasuk lewat tombol di bawah.", "One-time: this schedule is deleted after it runs, including with the button below.")),
                 )
             })
             .when(!job.protected, |d| {
@@ -343,7 +344,7 @@ impl Shell {
                             d.child(
                                 Button::new("job-run")
                                     .small()
-                                    .label("Jalankan sekarang")
+                                    .label(tr!("Jalankan sekarang", "Run now"))
                                     .disabled(!job.enabled || job.state.pending)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.error = None;
@@ -360,13 +361,13 @@ impl Shell {
                             Button::new("job-topic")
                                 .ghost()
                                 .small()
-                                .label("Buka topiknya")
+                                .label(tr!("Buka topiknya", "Open its topic"))
                                 .on_click(cx.listener(move |this, _, window, cx| this.open(chat.clone(), window, cx)))
                         }))
                         .child(Button::new("job-edit").ghost().small().label("Edit").on_click(cx.listener(
                             move |this, _, window, cx| this.ask_edit_job(&edit_id, window, cx),
                         )))
-                        .child(Button::new("job-delete").ghost().small().label("Hapus").on_click(cx.listener(
+                        .child(Button::new("job-delete").ghost().small().label(tr!("Hapus", "Delete")).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.dialog = Some(Dialog::DeleteJob { id: delete_id.clone(), name: one_line(&name) });
                                 this.dialog_focus.focus(window, cx);
@@ -384,9 +385,9 @@ impl Shell {
         let open = self.jobs.run.as_ref().is_some_and(|(id, run)| *id == job.id && *run == at);
         let failed = run.status == "error";
         let status = match run.status.as_str() {
-            "ok" => "Berhasil",
-            "error" => "Gagal",
-            "skipped" => "Dilewati",
+            "ok" => tr!("Berhasil", "Succeeded"),
+            "error" => tr!("Gagal", "Failed"),
+            "skipped" => tr!("Dilewati", "Skipped"),
             other => other,
         };
         let (target, hover) = (job.clone(), theme.muted.opacity(0.6));
@@ -412,9 +413,9 @@ impl Shell {
                         d.cursor_pointer()
                             .hover(move |d| d.bg(hover))
                             .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(if open {
-                                "Tutup"
+                                tr!("Tutup", "Close")
                             } else {
-                                "Lihat hasil"
+                                tr!("Lihat hasil", "View result")
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| this.select_run(&target, at, cx)))
                     }),
@@ -425,8 +426,8 @@ impl Shell {
                 }))
                 .child(
                     div().my_1().px_3().py_2().rounded(theme.radius).bg(theme.muted.opacity(0.6)).child(match &self.jobs.result {
-                        None => div().text_color(theme.muted_foreground).child("Memuat hasil").into_any_element(),
-                        Some(Err(err)) => div().text_color(theme.danger).child(format!("Hasilnya gagal dimuat: {err}")).into_any_element(),
+                        None => div().text_color(theme.muted_foreground).child(tr!("Memuat hasil", "Loading result")).into_any_element(),
+                        Some(Err(err)) => div().text_color(theme.danger).child(trf!("Hasilnya gagal dimuat: {err}", "The result could not be loaded: {err}")).into_any_element(),
                         Some(Ok(state)) => TextView::new(state).markdown_extensions(crate::diagram::extensions()).into_any_element(),
                     }),
                 )
@@ -458,9 +459,9 @@ impl Shell {
                 .ghost()
                 .small()
                 .icon(Icon::from(IconName::Bot))
-                .label(if active > 0 { format!("{active} subagent berjalan") } else { format!("{total} subagent") })
+                .label(if active > 0 { trf!("{active} subagent berjalan", "Subagents running: {active}") } else { crate::lang::count(trf!("{total} subagent", "{total} subagents")) })
                 .when(active > 0, |b| b.text_color(cx.theme().primary))
-                .tooltip("Tampilkan atau sembunyikan daftar subagent")
+                .tooltip(tr!("Tampilkan atau sembunyikan daftar subagent", "Show or hide the subagent list"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.tasks.open = this.aside.take().is_some() || !this.tasks.open;
                     cx.notify();
@@ -490,13 +491,13 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Subagent"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr!("Subagent", "Subagents")))
                     .child(
                         Button::new("tasks-close")
                             .ghost()
                             .small()
                             .icon(Icon::from(IconName::X))
-                            .accessibility_label("Tutup daftar subagent")
+                            .accessibility_label(tr!("Tutup daftar subagent", "Close subagent list"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.tasks.open = false;
                                 cx.notify();
@@ -577,12 +578,12 @@ impl Shell {
                             div().pt_1().text_color(theme.danger).child(err.clone())
                         }))
                         .when(task.stop_reason.as_deref() == Some("host_restarted"), |d| {
-                            d.child(div().pt_1().text_color(theme.muted_foreground).child("Gateway dimulai ulang saat tugas ini berjalan."))
+                            d.child(div().pt_1().text_color(theme.muted_foreground).child(tr!("Gateway dimulai ulang saat tugas ini berjalan.", "The gateway restarted while this task was running.")))
                         })
                         .children(step.filter(|_| active).map(|name| {
-                            div().pt_1().text_color(theme.muted_foreground).child(format!("Langkah terakhir: {name}"))
+                            div().pt_1().text_color(theme.muted_foreground).child(trf!("Langkah terakhir: {name}", "Last step: {name}"))
                         }))
-                        .child(label("Tugas"))
+                        .child(label(tr!("Tugas", "Task")))
                         .child(
                             div()
                                 .id("task-text")
@@ -591,10 +592,10 @@ impl Shell {
                                 .line_height(relative(1.5))
                                 .child(task.task_description.clone()),
                         )
-                        .children(self.tasks.result.as_ref().map(|state| div().child(label("Hasil")).child(TextView::new(state).markdown_extensions(crate::diagram::extensions()))))
+                        .children(self.tasks.result.as_ref().map(|state| div().child(label(tr!("Hasil", "Result"))).child(TextView::new(state).markdown_extensions(crate::diagram::extensions()))))
                         .child(
                             div().pt_3().flex().child(
-                                Button::new("task-thread").small().label("Buka percakapan lengkap").on_click(cx.listener(
+                                Button::new("task-thread").small().label(tr!("Buka percakapan lengkap", "Open full conversation")).on_click(cx.listener(
                                     move |this, _, _, cx| this.open_thread(thread_id.clone(), thread_title.clone(), cx),
                                 )),
                             ),
@@ -604,7 +605,7 @@ impl Shell {
                                 div().pt_3().flex().child(
                                     Button::new("task-stop")
                                         .small()
-                                        .label("Hentikan")
+                                        .label(tr!("Hentikan", "Stop"))
                                         .disabled(task.state == "stopping")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(chat_id) = this.current.clone() {

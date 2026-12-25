@@ -107,15 +107,15 @@ fn source_of(event: &InboundEvent) -> Option<String> {
 /// Kenapa teks ini tidak bisa dikirim sebagai suntingan. Aturannya milik gateway.
 pub fn edit_refusal(text: &str) -> Option<&'static str> {
     if text.trim_start().starts_with(['/', '!']) {
-        return Some("Perintah tidak bisa dipakai saat mengedit. Kirim sebagai pesan baru.");
+        return Some(tr!("Perintah tidak bisa dipakai saat mengedit. Kirim sebagai pesan baru.", "Commands cannot be used while editing. Send it as a new message."));
     }
     let mention = text.split_whitespace().any(|w| {
         w.strip_prefix('@').and_then(|w| w.chars().next()).is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
     });
     if mention {
-        return Some("Sebutan dengan @ tidak bisa dipakai saat mengedit. Kirim sebagai pesan baru.");
+        return Some(tr!("Sebutan dengan @ tidak bisa dipakai saat mengedit. Kirim sebagai pesan baru.", "@ mentions cannot be used while editing. Send it as a new message."));
     }
-    text.starts_with("> [!QUOTE]").then_some("Pesan berisi kutipan tidak bisa diedit.")
+    text.starts_with("> [!QUOTE]").then_some(tr!("Pesan berisi kutipan tidak bisa diedit.", "Messages with a quote cannot be edited."))
 }
 
 #[derive(Debug, Default)]
@@ -306,13 +306,13 @@ impl Transcript {
                     Some("failed") | Some("error") => {
                         let message = failure_message.as_deref().map(str::trim).unwrap_or("");
                         self.push_notice(if message.is_empty() {
-                            "Giliran ini gagal. Kirim ulang pesannya untuk mencoba lagi."
+                            tr!("Giliran ini gagal. Kirim ulang pesannya untuk mencoba lagi.", "This turn failed. Send the message again to retry.")
                         } else {
                             message
                         });
                     }
                     Some("cancelled") => {
-                        self.push_notice("Dihentikan.");
+                        self.push_notice(tr!("Dihentikan.", "Stopped."));
                     }
                     _ => {}
                 }

@@ -92,6 +92,17 @@ impl SidebarState {
         self.string_list("pinned_keys")
     }
 
+    /// Topik yang dikelompokkan sebagai panel di WebUI.
+    pub fn groups(&self) -> Vec<Vec<String>> {
+        let tabs = self.0.pointer("/workbench/tabs").and_then(Value::as_object);
+        tabs.into_iter()
+            .flat_map(|tabs| tabs.values())
+            .filter_map(|tab| tab.get("paneKeys")?.as_array())
+            .map(|keys| keys.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+            .filter(|keys| keys.len() > 1)
+            .collect()
+    }
+
     pub fn title_overrides(&self) -> Map<String, Value> {
         self.0
             .get("title_overrides")
@@ -369,7 +380,7 @@ impl<'a, T: Transport> SessionOps<'a, T> {
         if kept || title.trim().is_empty() {
             Ok(())
         } else {
-            Err(anyhow!("Nama tidak tersimpan karena ditimpa WebUI yang sedang terbuka. Muat ulang tab WebUI, lalu coba lagi."))
+            Err(anyhow!(tr!("Nama tidak tersimpan karena ditimpa WebUI yang sedang terbuka. Muat ulang tab WebUI, lalu coba lagi.", "The name was not saved because an open WebUI tab overwrote it. Reload that tab, then try again.")))
         }
     }
 
@@ -393,7 +404,7 @@ impl<'a, T: Transport> SessionOps<'a, T> {
         let result = mutate(self.transport, "session.delete", delete_payload(session_key, confirmed)).await?;
         let jobs = blocking_jobs(&result);
         if jobs.is_empty() && result.get("deleted").and_then(Value::as_bool) != Some(true) {
-            return Err(anyhow!("Topik tidak terhapus. Muat ulang lalu coba lagi."));
+            return Err(anyhow!(tr!("Topik tidak terhapus. Muat ulang lalu coba lagi.", "The topic was not deleted. Reload and try again.")));
         }
         Ok(jobs)
     }
@@ -456,6 +467,15 @@ impl<'a, T: Transport> SessionOps<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webui_panes_are_read_as_groups() {
+        let state = SidebarState::from_json(json!({"workbench":{"tabs":{
+            "a":{"paneKeys":["websocket:1","websocket:2"]},"b":{"paneKeys":["websocket:3"]},"c":{}
+        }}}));
+        assert_eq!(state.groups(), [["websocket:1", "websocket:2"]]);
+        assert!(SidebarState::from_json(json!({})).groups().is_empty());
+    }
 
     #[test]
     fn a_blocked_delete_names_its_automations() {

@@ -258,6 +258,18 @@ pub enum InboundEvent {
         #[serde(default)]
         goal_state: Option<Goal>,
     },
+    TranscriptionResult {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        text: String,
+    },
+    TranscriptionError {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        detail: String,
+    },
     Error {
         #[serde(default)]
         detail: Option<String>,

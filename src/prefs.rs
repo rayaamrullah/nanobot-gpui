@@ -21,17 +21,25 @@ pub struct Prefs {
     /// Ukuran huruf percakapan dalam piksel.
     pub text: f32,
     pub by_project: bool,
+    pub english: bool,
 }
 
 impl Global for Prefs {}
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: Look::System, text: 15., by_project: false }
+        Self { theme: Look::System, text: 15., by_project: false, english: false }
     }
 }
 
-pub const SIZES: [(&str, f32); 4] = [("Kecil", 14.), ("Sedang", 15.), ("Besar", 17.), ("Sangat besar", 19.)];
+pub fn sizes() -> [(&'static str, f32); 4] {
+    [
+        (tr!("Kecil", "Small"), 14.),
+        (tr!("Sedang", "Medium"), 15.),
+        (tr!("Besar", "Large"), 17.),
+        (tr!("Sangat besar", "Extra large"), 19.),
+    ]
+}
 
 /// `NANOBOT_GUI_PREFS` menunjuk berkas lain; dipakai untuk uji.
 fn path() -> Option<PathBuf> {
@@ -49,7 +57,9 @@ fn parse(raw: &str) -> Prefs {
 
 /// Berkas yang hilang atau rusak berarti setelan bawaan.
 pub fn load() -> Prefs {
-    path().and_then(|p| std::fs::read_to_string(p).ok()).map(|raw| parse(&raw)).unwrap_or_default()
+    let prefs = path().and_then(|p| std::fs::read_to_string(p).ok()).map(|raw| parse(&raw)).unwrap_or_default();
+    crate::lang::set(prefs.english);
+    prefs
 }
 
 pub fn get(cx: &App) -> Prefs {
@@ -58,8 +68,9 @@ pub fn get(cx: &App) -> Prefs {
 
 pub fn save(prefs: Prefs, cx: &mut App) -> std::io::Result<()> {
     let raw = serde_json::to_string_pretty(&prefs)?;
+    crate::lang::set(prefs.english);
     cx.set_global(prefs);
-    let path = path().ok_or_else(|| std::io::Error::other("folder setelan tidak ditemukan"))?;
+    let path = path().ok_or_else(|| std::io::Error::other(tr!("folder setelan tidak ditemukan", "settings folder not found")))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

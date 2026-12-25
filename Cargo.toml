@@ -28,6 +28,7 @@ merman = { version = "0.13.1", default-features = false, features = [
 markdown = "1"
 # Versi yang sama dengan milik gpui; dipakai untuk mengecilkan gambar.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+cpal = "0.18.2"
 
 [profile.dev]
 debug = "line-tables-only"

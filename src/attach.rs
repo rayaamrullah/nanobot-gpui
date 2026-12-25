@@ -30,9 +30,9 @@ impl Attachment {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let info = std::fs::metadata(path).map_err(|err| unreadable(&name, &err))?;
         if !info.is_file() {
-            bail!("{name} adalah folder. Lampirkan berkasnya satu per satu.");
+            bail!(trf!("{name} adalah folder. Lampirkan berkasnya satu per satu.", "{name} is a folder. Attach its files one by one."));
         }
-        let mime = mime_for(&name).ok_or_else(|| anyhow!("Jenis berkas {name} belum didukung gateway."))?;
+        let mime = mime_for(&name).ok_or_else(|| anyhow!(trf!("Jenis berkas {name} belum didukung gateway.", "The gateway does not support this file type: {name}.")))?;
         Ok(Self { name, mime, size: info.len(), source: Source::Path(path.to_path_buf()) })
     }
 
@@ -43,7 +43,7 @@ impl Attachment {
             "image/jpeg" => ("image/jpeg", bytes),
             "image/webp" => ("image/webp", bytes),
             "image/gif" => ("image/gif", bytes),
-            _ => ("image/png", png(&image::load_from_memory(&bytes).context("Gambar di papan klip tidak bisa dibaca")?)?),
+            _ => ("image/png", png(&image::load_from_memory(&bytes).context(tr!("Gambar di papan klip tidak bisa dibaca", "The image on the clipboard could not be read"))?)?),
         };
         let name = format!("tempelan.{}", mime.trim_start_matches("image/"));
         Ok(Self { name, mime, size: bytes.len() as u64, source: Source::Bytes(bytes) })
@@ -61,11 +61,11 @@ impl Attachment {
 /// Galat Windows berbahasa sistem, jadi sebabnya ditulis ulang di sini.
 pub fn unreadable(name: &str, err: &std::io::Error) -> anyhow::Error {
     match err.kind() {
-        std::io::ErrorKind::NotFound => anyhow!("{name} tidak ditemukan. Mungkin sudah dipindahkan atau dihapus."),
-        std::io::ErrorKind::PermissionDenied => anyhow!("{name} tidak boleh dibaca oleh aplikasi ini."),
+        std::io::ErrorKind::NotFound => anyhow!(trf!("{name} tidak ditemukan. Mungkin sudah dipindahkan atau dihapus.", "{name} was not found. It may have been moved or deleted.")),
+        std::io::ErrorKind::PermissionDenied => anyhow!(trf!("{name} tidak boleh dibaca oleh aplikasi ini.", "This app is not allowed to read {name}.")),
         // 32: sedang dikunci program lain.
-        _ if err.raw_os_error() == Some(32) => anyhow!("{name} sedang dipakai program lain."),
-        _ => anyhow!("{name} tidak bisa dibaca: {err}"),
+        _ if err.raw_os_error() == Some(32) => anyhow!(trf!("{name} sedang dipakai program lain.", "{name} is in use by another program.")),
+        _ => anyhow!(trf!("{name} tidak bisa dibaca: {err}", "{name} could not be read: {err}")),
     }
 }
 
@@ -75,24 +75,24 @@ pub fn add(list: &mut Vec<Attachment>, item: Attachment) -> Result<()> {
         return Ok(());
     }
     if item.size == 0 {
-        bail!("{} kosong.", item.name);
+        bail!(trf!("{} kosong.", "{} is empty.", item.name));
     }
     let limit = if item.is_video() { MAX_VIDEO } else { MAX_FILE };
     if item.size > limit {
-        bail!("{} berukuran {}, batasnya {}.", item.name, size_label(item.size), size_label(limit));
+        bail!(trf!("{} berukuran {}, batasnya {}.", "{} is {}, the limit is {}.", item.name, size_label(item.size), size_label(limit)));
     }
     let videos = list.iter().filter(|a| a.is_video()).count();
     if item.is_video() {
         if videos > 0 {
-            bail!("Hanya satu video per pesan.");
+            bail!(tr!("Hanya satu video per pesan.", "Only one video per message."));
         }
     } else {
         if list.len() - videos >= MAX_FILES {
-            bail!("Paling banyak {MAX_FILES} berkas per pesan.");
+            bail!(trf!("Paling banyak {MAX_FILES} berkas per pesan.", "At most {MAX_FILES} files per message."));
         }
         let total: u64 = list.iter().filter(|a| !a.is_video()).map(|a| a.size).sum();
         if total + item.size > MAX_TOTAL {
-            bail!("Jumlah ukuran lampiran melewati {}.", size_label(MAX_TOTAL));
+            bail!(trf!("Jumlah ukuran lampiran melewati {}.", "The attachments add up to more than {}.", size_label(MAX_TOTAL)));
         }
     }
     list.push(item);

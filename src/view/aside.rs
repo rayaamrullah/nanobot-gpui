@@ -122,7 +122,7 @@ impl Shell {
                     .decode(data)
                     .map_err(anyhow::Error::from)
                     .and_then(|bytes| attach::shrink(&bytes, 1_200, 1_600))
-                    .map_err(|_| "Gambar ini tidak bisa ditampilkan. Buka di aplikasi lain.".to_string())?;
+                    .map_err(|_| tr!("Gambar ini tidak bisa ditampilkan. Buka di aplikasi lain.", "This image cannot be shown. Open it in another app.").to_string())?;
                 let (width, height) = attach::fit(&png, 520., 1_600.);
                 Content::Image { image: Arc::new(Image::from_bytes(ImageFormat::Png, png)), width, height }
             } else {
@@ -130,9 +130,9 @@ impl Shell {
                 let total = content.lines().count();
                 let shown = content.lines().take(LINE_LIMIT).collect::<Vec<_>>().join("\n");
                 if total > LINE_LIMIT {
-                    cut = Some(format!("Menampilkan {} dari {} baris", thousands(LINE_LIMIT as i64), thousands(total as i64)));
+                    cut = Some(trf!("Menampilkan {} dari {} baris", "Showing {} of {} lines", thousands(LINE_LIMIT as i64), thousands(total as i64)));
                 } else if value.get("truncated").and_then(Value::as_bool) == Some(true) {
-                    cut = Some("Hanya bagian awal berkas yang ditampilkan".into());
+                    cut = Some(tr!("Hanya bagian awal berkas yang ditampilkan", "Only the start of the file is shown").into());
                 }
                 let markdown = if text("language") == "markdown" { shown } else { fenced(&shown, text("language")) };
                 Content::Text(cx.new(|cx| TextViewState::markdown(&markdown, cx).selectable(true)))
@@ -180,7 +180,7 @@ impl Shell {
         let theme = cx.theme();
         let aside = self.aside.as_ref()?;
         let (title, wide) = match aside {
-            Aside::Context { .. } => ("Berkas di konteks".into(), false),
+            Aside::Context { .. } => (tr!("Berkas di konteks", "Files in context").into(), false),
             Aside::File(p) => (one_line(p.path.rsplit(['\\', '/']).next().unwrap_or(&p.path)), true),
         };
         let back = matches!(aside, Aside::File(Preview { back: true, .. }));
@@ -203,7 +203,7 @@ impl Shell {
                         .small()
                         .ml(px(-8.))
                         .icon(Icon::from(IconName::ChevronLeft))
-                        .accessibility_label("Kembali ke daftar berkas")
+                        .accessibility_label(tr!("Kembali ke daftar berkas", "Back to file list"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_context(window, cx))),
                 )
             })
@@ -213,8 +213,8 @@ impl Shell {
                     .ghost()
                     .small()
                     .icon(Icon::from(IconName::ExternalLink))
-                    .tooltip("Buka di aplikasi lain")
-                    .accessibility_label("Buka di aplikasi lain")
+                    .tooltip(tr!("Buka di aplikasi lain", "Open in another app"))
+                    .accessibility_label(tr!("Buka di aplikasi lain", "Open in another app"))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         // Skrip akan jalan kalau dibuka, jadi cukup ditunjukkan di folder.
                         if attach::opens_safely(&path.to_string_lossy()) {
@@ -229,7 +229,7 @@ impl Shell {
                     .ghost()
                     .small()
                     .icon(Icon::from(IconName::X))
-                    .accessibility_label("Tutup panel")
+                    .accessibility_label(tr!("Tutup panel", "Close panel"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.aside = None;
                         cx.notify();
@@ -302,17 +302,17 @@ impl Shell {
             .px_2()
             .pb_4()
             .map(|d| match error {
-                Some(err) => d.child(note(format!("Daftar berkas gagal dimuat: {err}"))),
+                Some(err) => d.child(note(trf!("Daftar berkas gagal dimuat: {err}", "The file list could not be loaded: {err}"))),
                 None if files.is_empty() => d.child(note(if loading {
-                    "Memuat daftar berkas".into()
+                    tr!("Memuat daftar berkas", "Loading file list").into()
                 } else {
-                    "Gateway tidak mencatat berkas untuk giliran terakhir topik ini.".into()
+                    tr!("Gateway tidak mencatat berkas untuk giliran terakhir topik ini.", "The gateway recorded no files for this topic's last turn.").into()
                 })),
-                None => d.child(note(format!("{count} berkas dimuat, sekitar {} token.", thousands(total)))),
+                None => d.child(note(trf!("{count} berkas dimuat, sekitar {} token.", "Files loaded: {count}, about {} tokens.", thousands(total)))),
             })
             .children(loaded.into_iter().enumerate().map(|(i, f)| row(f, i)))
             .when(!found.is_empty(), |d| {
-                d.child(head("Ditautkan, isinya belum dimuat")).children(found.into_iter().enumerate().map(|(i, f)| row(f, count + i)))
+                d.child(head(tr!("Ditautkan, isinya belum dimuat", "Linked, content not loaded"))).children(found.into_iter().enumerate().map(|(i, f)| row(f, count + i)))
             })
             .into_any_element()
     }
@@ -321,7 +321,7 @@ impl Shell {
         let theme = cx.theme();
         let note = |text: String| div().px_4().py_2().text_color(theme.muted_foreground).child(text).into_any_element();
         let body = match &preview.body {
-            None => return note("Memuat berkas".into()),
+            None => return note(tr!("Memuat berkas", "Loading file").into()),
             Some(Err(message)) => return div().child(note(preview.path.clone())).child(note(message.clone())).into_any_element(),
             Some(Ok(body)) => body,
         };

@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod lang;
+
 // Modul bertanda `dead_code` disalin utuh dari nanobot-gui-rs beserta tesnya;
 // sebagian fungsinya untuk halaman yang belum ada di sini.
 #[allow(dead_code)]
@@ -20,12 +23,14 @@ mod mutate;
 mod prefs;
 #[allow(dead_code)]
 mod protocol;
+mod remote;
 #[allow(dead_code)]
 mod session_ops;
 #[allow(dead_code)]
 mod settings;
 mod transcript;
 mod view;
+mod voice;
 mod worker;
 mod workspace;
 
