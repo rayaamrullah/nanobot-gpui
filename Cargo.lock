@@ -4858,6 +4858,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "cpal",
+ "embed-resource",
  "futures-util",
  "gpui-kit",
  "image",

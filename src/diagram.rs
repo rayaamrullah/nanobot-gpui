@@ -31,10 +31,10 @@ const LIGHT: &str = r##"{"schema_version":2,"extends":"studio","form":{"radius":
 "data":{"ink":["#1d6b57","#2563eb","#b45309","#7c3aed","#be123c","#0369a1","#4d7c0f","#a21caf","#9a3412","#4338ca"],
 "fill":["#a9d8c7","#bfdbfe","#fde68a","#ddd6fe","#fecdd3","#bae6fd","#d9f99d","#f5d0fe","#fed7aa","#c7d2fe"],"fill_ink":"#1b2421"}}}}"##;
 const DARK: &str = r##"{"schema_version":2,"extends":"studio","form":{"radius":7,"elevation":"flat"},"typography":{"sans":["Segoe UI","Arial","sans-serif"]},
-"appearances":{"dark":{"seed":{"canvas":"#171b1a","surface":"#202625","ink":"#e6ecea","accent":"#7accb1"},
-"roles":{"surface.container":"#1b201f","stroke.border":"#5f6d69","stroke.connector":"#93a19c","text.muted":"#a3b0ac"},
-"data":{"ink":["#7accb1","#60a5fa","#fbbf24","#a78bfa","#fb7185","#38bdf8","#a3e635","#e879f9","#fb923c","#818cf8"],
-"fill":["#2f6a58","#223d5c","#5c3d12","#341f5c","#61192c","#0e4266","#2e4a14","#581c66","#5e2b14","#2a327c"],"fill_ink":"#f1f5f9"}}}}"##;
+"appearances":{"dark":{"seed":{"canvas":"#1d1916","surface":"#2b2520","ink":"#ece4da","accent":"#e0a766"},
+"roles":{"surface.container":"#241f1b","stroke.border":"#75685b","stroke.connector":"#ab9e91","text.muted":"#b8ab9d"},
+"data":{"ink":["#e0a766","#60a5fa","#7accb1","#a78bfa","#fb7185","#38bdf8","#a3e635","#e879f9","#fb923c","#818cf8"],
+"fill":["#8a6130","#223d5c","#2f5f50","#341f5c","#61192c","#0e4266","#2e4a14","#581c66","#5e2b14","#2a327c"],"fill_ink":"#f7f0e7"}}}}"##;
 
 /// Sumber diagram dan apakah digambar untuk tema gelap.
 type Key = (SharedString, bool);
