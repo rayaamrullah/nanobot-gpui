@@ -139,6 +139,18 @@ pub enum InboundEvent {
         text: String,
         #[serde(default)]
         media_urls: Vec<Media>,
+        /// Identitas pesan di gateway, dipakai untuk mengeditnya.
+        #[serde(default)]
+        input_id: Option<String>,
+        #[serde(default)]
+        turn_id: Option<String>,
+        #[serde(default)]
+        projection_id: Option<String>,
+    },
+    /// Riwayat ditulis ulang, misalnya karena sebuah pesan diedit.
+    HistoryInvalidated {
+        #[serde(default)]
+        chat_id: String,
     },
     Delta {
         #[serde(default)]

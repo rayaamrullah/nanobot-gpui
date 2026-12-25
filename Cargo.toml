@@ -14,6 +14,16 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Mermaid ke SVG; digambar oleh perender SVG milik gpui. Hanya tipe diagram yang
+# juga didukung WebUI, supaya build dan binernya tidak membengkak.
+merman = { version = "0.13.1", default-features = false, features = [
+    "svg", "native-compact", "parity-svg", "layout-shoal",
+    "diagram-flowchart", "diagram-sequence", "diagram-class", "diagram-state", "diagram-er",
+    "diagram-gantt", "diagram-pie", "diagram-quadrant-chart", "diagram-mindmap", "diagram-journey",
+    "diagram-git-graph", "diagram-architecture", "diagram-xychart", "diagram-timeline",
+] }
+# Versi yang sama dengan milik gpui-base.
+markdown = "1"
 # Versi yang sama dengan milik gpui; dipakai untuk mengecilkan gambar.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 

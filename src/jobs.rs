@@ -106,6 +106,15 @@ impl Group {
     }
 }
 
+/// Jadwal yang baru saja gagal dibanding daftar sebelumnya.
+pub fn new_failures<'a>(old: &[Job], new: &'a [Job]) -> Vec<&'a Job> {
+    let last = |job: &Job| job.state.run_history.iter().map(|r| r.run_at_ms).max().unwrap_or(0);
+    new.iter()
+        .filter(|job| job.failed())
+        .filter(|job| old.iter().any(|before| before.id == job.id && last(before) < last(job)))
+        .collect()
+}
+
 impl Job {
     pub fn group(&self) -> Group {
         if self.protected {
@@ -297,5 +306,17 @@ mod tests {
         ]}));
         assert_eq!(jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(jobs.iter().map(Job::group).collect::<Vec<_>>(), [Group::System, Group::Failed, Group::Paused]);
+    }
+
+    #[test]
+    fn only_a_fresh_failure_is_news() {
+        let job = |id: &str, status: &str, at: i64| -> Job {
+            serde_json::from_value(serde_json::json!({"id": id, "state": {"last_status": status,
+                "run_history": [{"run_at_ms": at, "status": status}]}})).unwrap()
+        };
+        let old = [job("a", "error", 1), job("b", "ok", 1), job("c", "ok", 1)];
+        let new = [job("a", "error", 1), job("b", "error", 2), job("c", "ok", 2), job("d", "error", 2)];
+        let ids: Vec<_> = new_failures(&old, &new).iter().map(|j| j.id.clone()).collect();
+        assert_eq!(ids, ["b"]);
     }
 }

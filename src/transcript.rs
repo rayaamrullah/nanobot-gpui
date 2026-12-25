@@ -61,7 +61,7 @@ impl Steps {
 
 #[derive(Debug, Clone)]
 pub enum Block {
-    User { text: String, media: Vec<Media> },
+    User { text: String, media: Vec<Media>, source: Option<String> },
     /// Berkas yang dikirim agent.
     Files(Vec<Media>),
     Steps(Steps),
@@ -88,6 +88,27 @@ pub struct ContextUse {
     pub cached_percent: Option<i64>,
 }
 
+/// Identitas pesan menurut gateway; pesan lama belum punya `input_id`.
+fn source_of(event: &InboundEvent) -> Option<String> {
+    let InboundEvent::UserMessage { input_id, turn_id, projection_id, .. } = event else { return None };
+    let given = |id: &Option<String>| id.clone().filter(|id| !id.is_empty());
+    given(input_id).or_else(|| given(turn_id).map(|t| format!("user:{t}"))).or_else(|| given(projection_id))
+}
+
+/// Kenapa teks ini tidak bisa dikirim sebagai suntingan. Aturannya milik gateway.
+pub fn edit_refusal(text: &str) -> Option<&'static str> {
+    if text.trim_start().starts_with(['/', '!']) {
+        return Some("Perintah tidak bisa dipakai saat mengedit. Kirim sebagai pesan baru.");
+    }
+    let mention = text.split_whitespace().any(|w| {
+        w.strip_prefix('@').and_then(|w| w.chars().next()).is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    });
+    if mention {
+        return Some("Sebutan dengan @ tidak bisa dipakai saat mengedit. Kirim sebagai pesan baru.");
+    }
+    text.starts_with("> [!QUOTE]").then_some("Pesan berisi kutipan tidak bisa diedit.")
+}
+
 #[derive(Debug, Default)]
 pub struct Transcript {
     pub context: Option<ContextUse>,
@@ -104,7 +125,7 @@ impl Transcript {
                 // Di riwayat tidak ada gema: tiap pesan dihitung, juga yang kembar,
                 // karena titik cabang ditentukan dari jumlah pesan.
                 InboundEvent::UserMessage { text, media_urls, .. } => {
-                    out.push_user(text, media_urls.clone());
+                    out.push_user(text, media_urls.clone(), source_of(event));
                 }
                 _ => {
                     out.apply(event);
@@ -170,9 +191,9 @@ impl Transcript {
         matches!(self.blocks.get(index + 1), None | Some(Block::User { .. }))
     }
 
-    pub fn push_user(&mut self, text: &str, media: Vec<Media>) -> Change {
+    pub fn push_user(&mut self, text: &str, media: Vec<Media>, source: Option<String>) -> Change {
         self.settle();
-        self.blocks.push(Block::User { text: text.to_string(), media });
+        self.blocks.push(Block::User { text: text.to_string(), media, source });
         self.turn_start = self.blocks.len();
         Change::From(self.blocks.len().saturating_sub(2))
     }
@@ -184,12 +205,20 @@ impl Transcript {
 
     pub fn apply(&mut self, event: &InboundEvent) -> Change {
         match event {
+            // Pesan yang dikirim dari sini baru punya identitas setelah diterima.
+            InboundEvent::MessageAccepted { turn_id, .. } if !turn_id.is_empty() => {
+                if let Some(Block::User { source: source @ None, .. }) = self.blocks.last_mut() {
+                    *source = Some(format!("user:{turn_id}"));
+                }
+                Change::None
+            }
             InboundEvent::UserMessage { text, media_urls, .. } if !text.trim().is_empty() || !media_urls.is_empty() => {
                 // Pesan yang dikirim dari sini sudah ditampilkan lebih dulu.
                 if self.turn_start == self.blocks.len() {
                     let at = self.blocks.len().saturating_sub(1);
-                    if let Some(Block::User { text: last, media }) = self.blocks.last_mut() {
+                    if let Some(Block::User { text: last, media, source }) = self.blocks.last_mut() {
                         if last.trim() == text.trim() && media.len() == media_urls.len() {
+                            *source = source_of(event).or(source.take());
                             if media_urls.is_empty() {
                                 return Change::None;
                             }
@@ -199,7 +228,7 @@ impl Transcript {
                         }
                     }
                 }
-                self.push_user(text, media_urls.clone())
+                self.push_user(text, media_urls.clone(), source_of(event))
             }
             InboundEvent::Delta { text, .. } if !text.is_empty() => {
                 if let Some(Block::Answer { text: old, streaming: true }) = self.blocks.last_mut() {
@@ -503,7 +532,7 @@ mod tests {
     #[test]
     fn deltas_append_and_final_message_does_not_duplicate() {
         let mut t = Transcript::default();
-        t.push_user("halo", Vec::new());
+        t.push_user("halo", Vec::new(), None);
         assert_eq!(t.apply(&user("halo")), Change::None);
         assert_eq!(t.apply(&ev(json!({"event":"delta","text":"ha"}))), Change::From(1));
         assert_eq!(t.apply(&ev(json!({"event":"delta","text":"i"}))), Change::Append("i".into()));
@@ -569,7 +598,7 @@ mod tests {
     fn echo_fills_in_attachment_urls() {
         let media = |url: &str| Media { kind: "image".into(), name: "a.png".into(), url: url.into() };
         let mut t = Transcript::default();
-        t.push_user("", vec![media("")]);
+        t.push_user("", vec![media("")], None);
         let echo = ev(json!({"event":"user_message","text":"","media_urls":[{"kind":"image","name":"a.png","url":"/api/media/x/y"}]}));
         assert_eq!(t.apply(&echo), Change::From(0));
         assert_eq!(t.blocks.len(), 1);
@@ -594,5 +623,30 @@ mod tests {
         assert_eq!(t.context, want);
         t.prepend(Transcript::default());
         assert_eq!(t.context, want);
+    }
+
+    #[test]
+    fn a_user_message_knows_how_the_gateway_calls_it() {
+        let id = |t: &Transcript| match t.blocks.last() { Some(Block::User { source, .. }) => source.clone(), _ => None };
+        let mut t = Transcript::default();
+        t.push_user("halo", Vec::new(), None);
+        assert_eq!(id(&t), None);
+        t.apply(&ev(json!({"event":"message_accepted","turn_id":"t1"})));
+        assert_eq!(id(&t).as_deref(), Some("user:t1"));
+        for (event, want) in [
+            (json!({"event":"user_message","text":"a","input_id":"user:x","projection_id":"p"}), "user:x"),
+            (json!({"event":"user_message","text":"a","turn_id":"y","projection_id":"p"}), "user:y"),
+            (json!({"event":"user_message","text":"a","projection_id":"p"}), "p"),
+        ] {
+            assert_eq!(id(&Transcript::from_events(&[ev(event)], false)).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn edits_the_gateway_would_refuse_are_caught_first() {
+        assert!(edit_refusal("/model").is_some());
+        assert!(edit_refusal("tanya @aljam3 dulu").is_some());
+        assert!(edit_refusal("surel a@b.id tidak masalah").is_none());
+        assert!(edit_refusal("harga @ 5000").is_none());
     }
 }

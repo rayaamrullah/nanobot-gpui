@@ -34,6 +34,7 @@ use crate::workspace::Choice;
 use crate::{FocusComposer, NewTopic, SearchTopics, ToggleSidebar};
 
 mod panels;
+mod shelf;
 use panels::{JobsPage, Tasks};
 
 enum Link {
@@ -117,6 +118,12 @@ pub struct Shell {
     search: Option<Entity<InputState>>,
     search_ix: usize,
     error: Option<String>,
+    /// Topik yang diarsipkan, dan apakah daftarnya sedang dibuka.
+    shelf: Vec<SessionSummary>,
+    shelf_open: bool,
+    editing: Option<shelf::Editing>,
+    /// Topik yang gilirannya dimulai dari sini dan belum selesai.
+    awaiting: std::collections::HashSet<String>,
     /// Kunci dan judul topik yang baru diarsipkan, untuk diurungkan.
     archived: Option<(String, SharedString)>,
     jobs: JobsPage,
@@ -170,8 +177,26 @@ impl Shell {
                 .placeholder("Tulis pesan")
         });
         composer.update(cx, |state, cx| state.focus(window, cx));
+        let (shell, handle) = (cx.weak_entity(), window.window_handle());
+        cx.on_system_notification_response(move |response, cx| {
+            let shell = shell.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = shell.update(cx, |this, cx| this.on_notification(&response.tag, window, cx));
+            });
+        });
         let subs = vec![
             cx.subscribe_in(&composer, window, Self::on_composer),
+            // Diagram selesai digambar: tinggi barisnya berubah.
+            cx.observe_global::<crate::diagram::Diagrams>(|this, cx| {
+                this.scroller.update(cx, |s, cx| {
+                    let at_end = s.is_following_tail() || !s.is_scrolled_up();
+                    s.remeasure(cx);
+                    if at_end {
+                        s.scroll_to_end(cx);
+                    }
+                });
+                cx.notify();
+            }),
             cx.observe_window_appearance(window, |_, window, cx| look::apply(Some(window), cx)),
         ];
         Self {
@@ -213,6 +238,10 @@ impl Shell {
             search: None,
             search_ix: 0,
             error: None,
+            shelf: Vec::new(),
+            shelf_open: false,
+            editing: None,
+            awaiting: Default::default(),
             archived: None,
             jobs: JobsPage::default(),
             tasks: Tasks::default(),
@@ -254,12 +283,14 @@ impl Shell {
                 self.transcript.settle();
                 self.sync(0, cx);
             }
-            UiEvent::Sessions { list, pinned } => {
+            UiEvent::Sessions { list, archived, pinned } => {
                 self.sessions = list;
+                self.shelf = archived;
                 self.pinned = pinned;
                 self.rebuild_rows();
             }
             UiEvent::Opened(chat_id) => {
+                self.awaiting.insert(chat_id.clone());
                 self.current = Some(chat_id);
                 self.opening = false;
                 self.working = true;
@@ -311,10 +342,11 @@ impl Shell {
                     self.new_topic(&NewTopic, window, cx);
                 }
                 self.sessions.retain(|s| s.key != key);
+                self.shelf.retain(|s| s.key != key);
                 self.rebuild_rows();
             }
             UiEvent::DeleteBlocked { key, jobs } => {
-                let title = self.sessions.iter().find(|s| s.key == key).map(|s| one_line(&s.title)).unwrap_or_default();
+                let title = self.by_key(&key).map(|s| one_line(&s.title)).unwrap_or_default();
                 self.dialog = Some(Dialog::Delete { key, title, jobs });
                 self.dialog_focus.focus(window, cx);
             }
@@ -325,7 +357,19 @@ impl Shell {
                     self.load_error = Some(message);
                 }
             }
-            UiEvent::Inbound(event) => self.on_inbound(event, cx),
+            UiEvent::Inbound(event) => {
+                let ended = match &event {
+                    InboundEvent::TurnEnd { chat_id, outcome, .. } => Some((chat_id.clone(), outcome.clone())),
+                    _ => None,
+                };
+                self.on_inbound(event, cx);
+                if let Some((chat_id, outcome)) = ended {
+                    self.notify_turn(&chat_id, outcome.as_deref(), window, cx);
+                }
+            }
+            UiEvent::EditFailed { chat_id, source, text, message } => {
+                self.edit_failed(chat_id, source, text, message, window, cx);
+            },
             UiEvent::Menus(data) => self.menu_data = data,
             UiEvent::Models(models) => self.models = models,
             UiEvent::Projects { choices, path, access } => {
@@ -374,7 +418,12 @@ impl Shell {
                     cx.reveal_path(&path);
                 }
             }
-            UiEvent::Jobs(result) => self.on_jobs(result),
+            UiEvent::Jobs(result) => {
+                if let Ok(new) = &result {
+                    self.notify_failures(new, window, cx);
+                }
+                self.on_jobs(result);
+            },
             UiEvent::JobResult { id, at, result } => self.on_job_result(id, at, result, cx),
             UiEvent::Tasks { chat_id, tasks } => {
                 if self.current.as_ref() == Some(&chat_id) {
@@ -393,6 +442,7 @@ impl Shell {
     fn on_inbound(&mut self, event: InboundEvent, cx: &mut Context<Self>) {
         let chat = match &event {
             InboundEvent::UserMessage { chat_id, .. }
+            | InboundEvent::HistoryInvalidated { chat_id }
             | InboundEvent::Delta { chat_id, .. }
             | InboundEvent::StreamEnd { chat_id, .. }
             | InboundEvent::Message { chat_id, .. }
@@ -409,6 +459,12 @@ impl Shell {
         }
         match &event {
             InboundEvent::MessageAccepted { .. } => self.working = true,
+            InboundEvent::HistoryInvalidated { .. } => {
+                if let Some(chat) = self.current.clone() {
+                    self.loading = true;
+                    self.cmd(Cmd::Open(chat));
+                }
+            }
             InboundEvent::SubagentTask { task, .. } => {
                 let shown = self.tasks.selected.as_ref() == Some(&task.task_id);
                 self.tasks.put(task.clone());
@@ -513,12 +569,14 @@ impl Shell {
     fn open(&mut self, chat_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.close_search(window, cx);
         self.jobs.open = false;
+        self.shelf_open = false;
         if self.current.as_deref() != Some(chat_id.as_str()) {
+            self.stop_edit(window, cx);
             self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
             self.current = Some(chat_id.clone());
             self.effort = None;
             self.marked = None;
-            self.drop_thumbs(cx);
+            self.drop_thumbs(window, cx);
             self.older = None;
             self.loading_older = false;
             self.transcript = Transcript::default();
@@ -542,9 +600,11 @@ impl Shell {
             self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
         }
         self.jobs.open = false;
+        self.shelf_open = false;
+        self.stop_edit(window, cx);
         self.current = Some(chat_id.clone());
         self.marked = None;
-        self.drop_thumbs(cx);
+        self.drop_thumbs(window, cx);
         self.older = None;
         self.loading_older = false;
         self.transcript = Transcript::default();
@@ -566,11 +626,13 @@ impl Shell {
     fn new_topic(&mut self, _: &NewTopic, window: &mut Window, cx: &mut Context<Self>) {
         self.close_search(window, cx);
         self.jobs.open = false;
+        self.shelf_open = false;
         self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
+        self.stop_edit(window, cx);
         self.current = None;
         self.effort = None;
         self.marked = None;
-        self.drop_thumbs(cx);
+        self.drop_thumbs(window, cx);
         self.older = None;
         self.loading_older = false;
         self.loading = false;
@@ -618,6 +680,10 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.editing.is_some() {
+            self.submit_edit(text, window, cx);
+            return;
+        }
         self.error = None;
         let refs = menus::references(&text, self.menu_data.items(MenuKind::Mention));
         let files = std::mem::take(&mut self.files);
@@ -647,7 +713,10 @@ impl Shell {
         });
         let draft = Draft { text: text.clone(), refs, files, options };
         match self.current.clone() {
-            Some(chat_id) => self.cmd(Cmd::Send { chat_id, draft }),
+            Some(chat_id) => {
+                self.awaiting.insert(chat_id.clone());
+                self.cmd(Cmd::Send { chat_id, draft });
+            }
             None => {
                 self.opening = true;
                 let scope = self.draft_changed.then(|| self.draft_scope.clone());
@@ -656,7 +725,7 @@ impl Shell {
         }
         self.working = true;
         self.marked = None;
-        if let Change::From(first) = self.transcript.push_user(&text, media) {
+        if let Change::From(first) = self.transcript.push_user(&text, media, None) {
             self.sync(first, cx);
         }
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
@@ -667,6 +736,11 @@ impl Shell {
     // --------------------------------------------------------- lampiran
 
     fn add_file(&mut self, file: anyhow::Result<Attachment>, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.error = Some("Lampiran tidak bisa ditambah saat mengedit. Selesaikan atau batalkan suntingannya dulu.".into());
+            cx.notify();
+            return;
+        }
         if let Err(err) = file.and_then(|file| attach::add(&mut self.files, file)) {
             self.error = Some(format!("{err:#}"));
         }
@@ -870,7 +944,7 @@ impl Shell {
     }
 
     fn ask_rename(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.iter().find(|s| s.key == key) else { return };
+        let Some(session) = self.by_key(&key) else { return };
         let title = one_line(&session.title);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Nama topik"));
         input.update(cx, |s, cx| {
@@ -888,7 +962,7 @@ impl Shell {
     }
 
     fn ask_delete(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.iter().find(|s| s.key == key) else { return };
+        let Some(session) = self.by_key(&key) else { return };
         self.dialog = Some(Dialog::Delete { key, title: one_line(&session.title), jobs: Vec::new() });
         self.dialog_focus.focus(window, cx);
         cx.notify();
@@ -966,7 +1040,11 @@ impl Shell {
         } else {
             menu
         };
-        let menu = menu.item(item("Arsipkan", |this, s, window, cx| this.archive(s.key.clone(), window, cx)));
+        let menu = if session.archived {
+            menu.item(item("Kembalikan dari arsip", |this, s, _, cx| this.restore(&s.key, cx)))
+        } else {
+            menu.item(item("Arsipkan", |this, s, window, cx| this.archive(s.key.clone(), window, cx)))
+        };
         if own {
             menu.separator().item(item("Hapus", |this, s, window, cx| this.ask_delete(s.key.clone(), window, cx)))
         } else {
@@ -1013,7 +1091,7 @@ impl Shell {
                 .into_any_element(),
             SideRow::Topic(i) => {
                 let session = &self.sessions[*i];
-                let active = !self.jobs.open && self.current.as_deref() == Some(session.chat_id.as_str());
+                let active = !self.on_page() && self.current.as_deref() == Some(session.chat_id.as_str());
                 let scheduled = self.jobs.jobs.iter().any(|j| j.enabled && j.session_key() == Some(session.key.as_str()));
                 let chat = session.chat_id.clone();
                 let key = session.key.clone();
@@ -1122,6 +1200,11 @@ impl Shell {
                         action("jobs", IconName::CalendarClock, "Automations", "")
                             .when(self.jobs.open, |d| d.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
                             .on_click(cx.listener(|this, _, _, cx| this.open_jobs(cx))),
+                    )
+                    .child(
+                        action("shelf", IconName::Archive, "Arsip", "")
+                            .when(self.shelf_open, |d| d.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_shelf(cx))),
                     ),
             )
             .child(
@@ -1178,7 +1261,8 @@ impl Shell {
             )
         });
         let body = match block {
-            Block::User { text, media } => div()
+            Block::User { text, media, .. } => div()
+                .group("question")
                 .pt_5()
                 .flex()
                 .flex_col()
@@ -1196,6 +1280,19 @@ impl Shell {
                             .text_size(look::TEXT)
                             .line_height(relative(1.55))
                             .child(if text.trim().is_empty() { "(lampiran)".to_string() } else { text.clone() }),
+                    )
+                })
+                .when(self.can_edit(index), |d| {
+                    d.child(
+                        div().h_6().opacity(0.).group_hover("question", |d| d.opacity(1.)).child(
+                            Button::new(("edit", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::from(IconName::Pencil))
+                                .tooltip("Edit lalu kirim ulang")
+                                .accessibility_label("Edit lalu kirim ulang")
+                                .on_click(cx.listener(move |this, _, window, cx| this.start_edit(index, window, cx))),
+                        ),
                     )
                 })
                 .into_any_element(),
@@ -1224,6 +1321,7 @@ impl Shell {
                     .gap_1()
                     .child(
                         TextView::new(state)
+                            .markdown_extensions(crate::diagram::extensions())
                             .style(style)
                             .selectable(true)
                             .stream_fade(true)
@@ -1281,7 +1379,8 @@ impl Shell {
     }
 
     /// Lepas gambar topik sebelumnya, termasuk hasil dekodenya di GPUI.
-    fn drop_thumbs(&mut self, cx: &mut Context<Self>) {
+    fn drop_thumbs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::diagram::clear(window, cx);
         for (_, image) in self.thumbs.drain() {
             if let Some(image) = image {
                 image.remove_asset(cx);
@@ -1534,9 +1633,18 @@ impl Shell {
 
     // ------------------------------------------------------ kotak pesan
 
+    /// Halaman lain sedang menutupi percakapan.
+    fn on_page(&self) -> bool {
+        self.jobs.open || self.shelf_open
+    }
+
+    fn by_key(&self, key: &str) -> Option<&SessionSummary> {
+        self.sessions.iter().chain(&self.shelf).find(|s| s.key == key)
+    }
+
     fn session(&self) -> Option<&SessionSummary> {
         let current = self.current.as_deref()?;
-        self.sessions.iter().find(|s| s.chat_id == current)
+        self.sessions.iter().chain(&self.shelf).find(|s| s.chat_id == current)
     }
 
     fn scope(&self) -> WorkspaceScope {
@@ -1783,6 +1891,7 @@ impl Shell {
                                     })),
                             )
                     }))
+                    .children(self.render_editing(cx))
                     .children(self.error.clone().map(|message| {
                         div()
                             .mb_2()
@@ -1834,11 +1943,14 @@ impl Shell {
                                     cx.stop_propagation();
                                 }
                             }))
-                            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
                                 if !this.menu.is_empty() {
                                     this.menu.clear();
                                     cx.stop_propagation();
                                     cx.notify();
+                                } else if this.editing.is_some() {
+                                    this.stop_edit(window, cx);
+                                    cx.stop_propagation();
                                 }
                             }))
                             .drag_over::<ExternalPaths>({
@@ -2151,12 +2263,12 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
         let floating = window.viewport_size().width < px(1080.);
-        let title = match self.session().filter(|_| !self.jobs.open) {
+        let title = match self.session().filter(|_| !self.on_page()) {
             Some(session) => one_line(&session.title),
             None => SharedString::default(),
         };
         // Terkirim, tetapi belum ada langkah atau teks yang masuk.
-        let waiting = !self.jobs.open && self.working && matches!(self.transcript.blocks.last(), Some(Block::User { .. }));
+        let waiting = !self.on_page() && !self.loading && self.working && matches!(self.transcript.blocks.last(), Some(Block::User { .. }));
         div()
             .size_full()
             .relative()
@@ -2202,7 +2314,7 @@ impl Render for Shell {
                                         })),
                                 )
                                 .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(title))
-                                .children(self.session().filter(|_| !self.jobs.open).cloned().map(|session| {
+                                .children(self.session().filter(|_| !self.on_page()).cloned().map(|session| {
                                     let (shell, pinned) = (cx.entity().downgrade(), self.pinned.contains(&session.key));
                                     Button::new("topic-menu")
                                         .ghost()
@@ -2213,7 +2325,7 @@ impl Render for Shell {
                                         .dropdown_menu(move |menu, _, _| Self::topic_menu(menu, shell.clone(), &session, pinned))
                                 }))
                                 .child(div().flex_1())
-                                .when(!self.jobs.open, |d| d.children(self.render_task_button(cx))),
+                                .when(!self.on_page(), |d| d.children(self.render_task_button(cx))),
                         ),
                     )
                     .child(
@@ -2224,7 +2336,13 @@ impl Render for Shell {
                             .flex()
                             .child(
                                 div().flex_1().min_w_0().h_full().flex().flex_col()
-                                    .child(if self.jobs.open { self.render_jobs(cx) } else { self.render_body(cx) })
+                                    .child(if self.jobs.open {
+                                        self.render_jobs(cx)
+                                    } else if self.shelf_open {
+                                        self.render_shelf(cx)
+                                    } else {
+                                        self.render_body(cx)
+                                    })
                                     .when(waiting, |d| {
                                         d.child(
                                             div().w_full().flex().justify_center().pb_2().child(
@@ -2235,9 +2353,9 @@ impl Render for Shell {
                                             ),
                                         )
                                     })
-                                    .when(!self.jobs.open, |d| d.child(self.render_composer(cx))),
+                                    .when(!self.on_page(), |d| d.child(self.render_composer(cx))),
                             )
-                            .when(self.tasks.open && !self.jobs.open && !self.tasks.list.is_empty(), |d| {
+                            .when(self.tasks.open && !self.on_page() && !self.tasks.list.is_empty(), |d| {
                                 d.child(self.render_tasks(floating, cx))
                             }),
                     ),

@@ -6,6 +6,7 @@
 mod activity;
 mod attach;
 mod config;
+mod diagram;
 mod find;
 mod gateway;
 #[allow(dead_code)]
@@ -36,6 +37,8 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            // Nama dan setelan notifikasinya di Windows.
+            cx.set_app_identity("nanobot.gpui", "nanobot");
             look::apply(None, cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-n", NewTopic, None),

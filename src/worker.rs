@@ -57,6 +57,10 @@ pub enum Cmd {
     Fork { chat_id: String, title: String, last: Option<String>, after: usize },
     /// Halaman riwayat sebelum kursor ini.
     Older { chat_id: String, before: String },
+    /// Muat ulang daftar topik.
+    Sessions,
+    /// Ganti isi pesan lama; balasan sesudahnya dibuang gateway.
+    Edit { chat_id: String, source: String, text: String },
     Jobs,
     /// `action`: enable, disable, run, atau delete.
     Job { id: String, action: &'static str },
@@ -78,7 +82,7 @@ pub struct Models {
 pub enum UiEvent {
     Connected,
     Disconnected(String),
-    Sessions { list: Vec<SessionSummary>, pinned: Vec<String> },
+    Sessions { list: Vec<SessionSummary>, archived: Vec<SessionSummary>, pinned: Vec<String> },
     Opened(String),
     History { chat_id: String, page: Page },
     /// `before` kursor yang diminta; `None` berarti gagal dimuat.
@@ -91,6 +95,8 @@ pub enum UiEvent {
     Inbound(InboundEvent),
     /// Pesan tidak jadi terkirim; isinya dikembalikan ke kotak.
     SendFailed { draft: Draft, message: String },
+    /// Suntingan ditolak; percakapan tidak berubah.
+    EditFailed { chat_id: String, source: String, text: String, message: String },
     Found { query: String, result: Result<Vec<Found>, String> },
     Thumb { url: String, png: Option<Vec<u8>> },
     FileReady(std::path::PathBuf),
@@ -203,7 +209,6 @@ impl Api {
         );
         match list {
             Ok(mut list) => {
-                list.retain(|s| !s.archived);
                 let mut pinned = Vec::new();
                 if let Ok(state) = state {
                     let titles = state.title_overrides();
@@ -214,7 +219,8 @@ impl Api {
                     }
                     pinned = state.pinned_keys();
                 }
-                let _ = ui.send(UiEvent::Sessions { list, pinned });
+                let (archived, list) = list.into_iter().partition(|s| s.archived);
+                let _ = ui.send(UiEvent::Sessions { list, archived, pinned });
             }
             Err(err) => {
                 let _ = ui.send(UiEvent::Error(format!("Daftar topik gagal dimuat: {err:#}")));
@@ -627,6 +633,17 @@ async fn handle(
             SessionOps::new(api.creds(), link).pin(&key, on).await?;
             api.sessions(ui).await;
         }
+        Cmd::Sessions => api.sessions(ui).await,
+        Cmd::Edit { chat_id, source, text } => {
+            *turn += 1;
+            let payload = serde_json::json!({
+                "chat_id": chat_id, "source_id": source, "text": text, "turn_id": turn_id(*turn),
+            });
+            if let Err(err) = link.request("chat.edit", payload, DEFAULT_TIMEOUT).await {
+                let message = edit_error(&format!("{err:#}"));
+                let _ = ui.send(UiEvent::EditFailed { chat_id, source, text, message });
+            }
+        }
         Cmd::Archive(key, on) => {
             SessionOps::new(api.creds(), link).archive(&key, on).await?;
             api.sessions(ui).await;
@@ -698,6 +715,25 @@ async fn handle(
 }
 
 /// Sebab penolakan jadwal yang dikenal ditulis dalam bahasa pengguna.
+fn edit_error(err: &str) -> String {
+    let known = [
+        ("edit_special_message", "Pesan ini dibuat otomatis oleh nanobot, jadi tidak bisa diedit."),
+        ("edit_mentions_unsupported", "Pesan dengan sebutan @ tidak bisa diedit. Kirim sebagai pesan baru."),
+        ("edit_context_unsupported", "Pesan berisi kutipan tidak bisa diedit."),
+        ("edit_commands_unsupported", "Perintah tidak bisa diedit. Kirim sebagai pesan baru."),
+        ("edit_attachments_unavailable", "Lampiran pesan ini sudah tidak tersedia, jadi pesannya tidak bisa diedit."),
+        ("edit_plain_text_only", "Hanya pesan teks yang bisa diedit."),
+        ("edit_source_changed", "Isi topik sudah berubah. Buka ulang topiknya, lalu edit lagi."),
+        ("edit_text_too_large", "Teksnya terlalu panjang."),
+        ("edit_request_conflict", "Suntingan sebelumnya masih diproses. Coba lagi sebentar lagi."),
+        ("edit_session_busy", "Agent masih bekerja di topik ini. Tunggu selesai atau hentikan dulu."),
+    ];
+    known
+        .iter()
+        .find(|(code, _)| err.contains(code))
+        .map_or_else(|| format!("Gateway menolak suntingan: {err}"), |(_, text)| text.to_string())
+}
+
 fn refused(err: &str) -> anyhow::Error {
     if err.contains("(status 404)") {
         anyhow!("Jadwal ini sudah tidak ada. Daftarnya sudah diperbarui.")

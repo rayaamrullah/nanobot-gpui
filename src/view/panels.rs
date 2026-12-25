@@ -90,6 +90,7 @@ impl Shell {
 
     pub(super) fn open_jobs(&mut self, cx: &mut Context<Self>) {
         self.jobs.open = true;
+        self.shelf_open = false;
         self.error = None;
         self.cmd(Cmd::Jobs);
         cx.notify();
@@ -105,6 +106,9 @@ impl Shell {
             if count % if pending { 3 } else { 20 } == 0 {
                 self.cmd(Cmd::Jobs);
             }
+        } else if count % 300 == 0 {
+            // Supaya jadwal yang gagal ketahuan juga saat halamannya tertutup.
+            self.cmd(Cmd::Jobs);
         } else if self.tasks.active() > 0 {
             cx.notify();
         }
@@ -401,7 +405,7 @@ impl Shell {
                     div().my_1().px_3().py_2().rounded(theme.radius).bg(theme.muted.opacity(0.6)).child(match &self.jobs.result {
                         None => div().text_color(theme.muted_foreground).child("Memuat hasil").into_any_element(),
                         Some(Err(err)) => div().text_color(theme.danger).child(format!("Hasilnya gagal dimuat: {err}")).into_any_element(),
-                        Some(Ok(state)) => TextView::new(state).into_any_element(),
+                        Some(Ok(state)) => TextView::new(state).markdown_extensions(crate::diagram::extensions()).into_any_element(),
                     }),
                 )
             })
@@ -561,7 +565,7 @@ impl Shell {
                                 .line_height(relative(1.5))
                                 .child(task.task_description.clone()),
                         )
-                        .children(self.tasks.result.as_ref().map(|state| div().child(label("Hasil")).child(TextView::new(state))))
+                        .children(self.tasks.result.as_ref().map(|state| div().child(label("Hasil")).child(TextView::new(state).markdown_extensions(crate::diagram::extensions()))))
                         .when(active, |d| {
                             d.child(
                                 div().pt_3().flex().child(
