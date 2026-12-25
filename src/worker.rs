@@ -296,7 +296,7 @@ impl Api {
         for file in files {
             let bytes = match &file.source {
                 Source::Bytes(bytes) => bytes.clone(),
-                Source::Path(path) => std::fs::read(path).map_err(|err| anyhow!("{} tidak bisa dibaca: {err}", file.name))?,
+                Source::Path(path) => std::fs::read(path).map_err(|err| attach::unreadable(&file.name, &err))?,
             };
             let reply = self
                 .http
@@ -673,7 +673,7 @@ async fn handle(
                 Err(err) => {
                     // Sakelar di layar dikembalikan ke keadaan sebenarnya.
                     api.jobs(ui).await;
-                    return Err(anyhow!("Gateway menolak perubahan jadwal: {err:#}"));
+                    return Err(refused(&format!("{err:#}")));
                 }
             }
         }
@@ -695,6 +695,19 @@ async fn handle(
         }
     }
     Ok(())
+}
+
+/// Sebab penolakan jadwal yang dikenal ditulis dalam bahasa pengguna.
+fn refused(err: &str) -> anyhow::Error {
+    if err.contains("(status 404)") {
+        anyhow!("Jadwal ini sudah tidak ada. Daftarnya sudah diperbarui.")
+    } else if err.contains("automation is disabled") {
+        anyhow!("Jadwal ini sedang dijeda. Aktifkan dulu untuk menjalankannya.")
+    } else if err.contains("no linked chat") {
+        anyhow!("Jadwal ini tidak punya topik tujuan, jadi tidak bisa dijalankan dari sini.")
+    } else {
+        anyhow!("Gateway menolak perubahan jadwal: {err}")
+    }
 }
 
 #[cfg(test)]

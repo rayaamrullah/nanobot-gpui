@@ -77,6 +77,14 @@ fn state_label(task: &SubagentTask) -> &'static str {
     }
 }
 
+/// Gateway hanya mengirim kode untuk galat yang dikenalnya.
+fn reason(err: &str) -> &str {
+    match err {
+        "connection" => "sambungan ke model terputus.",
+        other => other,
+    }
+}
+
 impl Shell {
     // ----------------------------------------------------- automations
 
@@ -278,10 +286,7 @@ impl Shell {
             .pl_6()
             .pb_4()
             .children(job.state.last_error.as_ref().filter(|_| job.failed()).map(|err| {
-                div().pt_1().text_color(theme.danger).child(match err.as_str() {
-                    "connection" => "Terakhir gagal karena sambungan ke model terputus.".to_string(),
-                    _ => format!("Terakhir gagal: {err}"),
-                })
+                div().pt_1().text_color(theme.danger).child(format!("Terakhir gagal: {}", reason(err)))
             }))
             .children(message.map(|text| {
                 div().child(label("Perintah")).child(
@@ -390,7 +395,7 @@ impl Shell {
             )
             .when(open, |d| {
                 d.children(run.error.as_ref().filter(|e| !e.trim().is_empty()).map(|err| {
-                    div().text_color(theme.danger).child(err.clone())
+                    div().text_color(theme.danger).child(reason(err).to_string())
                 }))
                 .child(
                     div().my_1().px_3().py_2().rounded(theme.radius).bg(theme.muted.opacity(0.6)).child(match &self.jobs.result {

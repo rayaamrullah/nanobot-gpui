@@ -28,7 +28,7 @@ pub struct Attachment {
 impl Attachment {
     pub fn from_path(path: &Path) -> Result<Self> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let info = std::fs::metadata(path).with_context(|| format!("{name} tidak bisa dibaca"))?;
+        let info = std::fs::metadata(path).map_err(|err| unreadable(&name, &err))?;
         if !info.is_file() {
             bail!("{name} adalah folder. Lampirkan berkasnya satu per satu.");
         }
@@ -55,6 +55,17 @@ impl Attachment {
 
     pub fn is_video(&self) -> bool {
         self.mime.starts_with("video/")
+    }
+}
+
+/// Galat Windows berbahasa sistem, jadi sebabnya ditulis ulang di sini.
+pub fn unreadable(name: &str, err: &std::io::Error) -> anyhow::Error {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => anyhow!("{name} tidak ditemukan. Mungkin sudah dipindahkan atau dihapus."),
+        std::io::ErrorKind::PermissionDenied => anyhow!("{name} tidak boleh dibaca oleh aplikasi ini."),
+        // 32: sedang dikunci program lain.
+        _ if err.raw_os_error() == Some(32) => anyhow!("{name} sedang dipakai program lain."),
+        _ => anyhow!("{name} tidak bisa dibaca: {err}"),
     }
 }
 
@@ -172,6 +183,12 @@ pub fn opens_safely(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_file_is_explained() {
+        let err = Attachment::from_path(Path::new("tidak-ada-uji.txt")).unwrap_err();
+        assert_eq!(format!("{err:#}"), "tidak-ada-uji.txt tidak ditemukan. Mungkin sudah dipindahkan atau dihapus.");
+    }
 
     fn file(name: &str, size: u64) -> Attachment {
         Attachment { name: name.into(), mime: mime_for(name).unwrap(), size, source: Source::Path(name.into()) }
