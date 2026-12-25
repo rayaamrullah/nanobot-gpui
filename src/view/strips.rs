@@ -49,6 +49,7 @@ impl Shell {
             }
         }
         self.temporary = Temporary::Off;
+        self.command = false;
         self.goal = None;
         self.goal_open = false;
         self.recovery = None;

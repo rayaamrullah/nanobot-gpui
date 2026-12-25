@@ -261,7 +261,15 @@ impl Transcript {
                 self.blocks.push(Block::Files(media_urls.clone()));
                 Change::From(first)
             }
-            InboundEvent::Message { text, kind, tool_events, .. } => {
+            // Balasan perintah bukan narasi agent, jadi tidak boleh terlipat ke
+            // langkah yang masih berjalan.
+            InboundEvent::Message { text, kind: None, side_channel: true, render_as, .. } if !text.trim().is_empty() => {
+                let text = if render_as.as_deref() == Some("text") { plain(text) } else { broken(text) };
+                self.blocks.push(Block::Answer { text, streaming: false });
+                self.turn_start = self.blocks.len();
+                Change::From(self.blocks.len() - 1)
+            }
+            InboundEvent::Message { text, kind, tool_events, render_as, .. } => {
                 if !tool_events.is_empty() {
                     let mut first = self.blocks.len();
                     for event in tool_events {
@@ -270,6 +278,7 @@ impl Transcript {
                     return Change::From(first);
                 }
                 match kind.as_deref().unwrap_or("") {
+                    "" if !text.trim().is_empty() && render_as.as_deref() == Some("text") => self.finish_answer(Some(&plain(text))),
                     "" if !text.trim().is_empty() => self.finish_answer(Some(text)),
                     "reasoning" => self.end_thought(Some(text)),
                     _ => Change::None,
@@ -538,6 +547,19 @@ impl Transcript {
     }
 }
 
+/// Teks polos dalam markdown: tiap baris tetap barisnya sendiri.
+fn plain(text: &str) -> String {
+    broken(&text.replace('<', "\\<"))
+}
+
+/// Ganti baris yang tetap terlihat; blok kode dibiarkan apa adanya.
+fn broken(text: &str) -> String {
+    if text.contains("```") {
+        return text.to_string();
+    }
+    text.trim_end().lines().collect::<Vec<_>>().join("  \n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +760,21 @@ mod tests {
         assert!(edit_refusal("tanya @aljam3 dulu").is_some());
         assert!(edit_refusal("surel a@b.id tidak masalah").is_none());
         assert!(edit_refusal("harga @ 5000").is_none());
+    }
+
+    #[test]
+    fn command_replies_keep_their_lines() {
+        let event = ev(json!({"event":"message","text":"Model: a\nTugas: <0>","side_channel":true,"render_as":"text"}));
+        assert!(matches!(&event, InboundEvent::Message { side_channel: true, .. }));
+        let shown = Transcript::from_events(&[event], false);
+        assert!(matches!(&shown.blocks[..], [Block::Answer { text, .. }] if text == "Model: a  \nTugas: \\<0>"));
+    }
+
+    #[test]
+    fn command_replies_stay_out_of_running_steps() {
+        let status = ev(json!({"event":"message","text":"Tasks: 1\nUptime: 2","side_channel":true}));
+        let t = Transcript::from_events(&[user("a"), tool("1", "start"), user("/status"), status, tool("1", "end"), end("ok"), done()], false);
+        assert_eq!(shape(&t), "USUASA");
+        assert!(matches!(&t.blocks[3], Block::Answer { text, .. } if text == "Tasks: 1  \nUptime: 2"));
     }
 }

@@ -148,6 +148,8 @@ pub struct Shell {
     editing: Option<shelf::Editing>,
     /// Topik yang gilirannya dimulai dari sini dan belum selesai.
     awaiting: std::collections::HashSet<String>,
+    /// Perintah dikirim saat agent diam; balasannya sekaligus akhirnya.
+    command: bool,
     /// Kunci topik yang baru diarsipkan dan kalimatnya, untuk diurungkan.
     archived: Option<(Vec<String>, SharedString)>,
     jobs: JobsPage,
@@ -271,6 +273,7 @@ impl Shell {
             shelf_open: false,
             editing: None,
             awaiting: Default::default(),
+            command: false,
             archived: None,
             temporary: Temporary::Off,
             goal: None,
@@ -418,7 +421,17 @@ impl Shell {
                     InboundEvent::TurnEnd { chat_id, outcome, .. } => Some((chat_id.clone(), outcome.clone())),
                     _ => None,
                 };
+                let answered = match &event {
+                    InboundEvent::Message { chat_id, side_channel: true, kind: None, .. } => Some(chat_id.clone()),
+                    _ => None,
+                };
                 self.on_inbound(event, cx);
+                if let Some(chat_id) = answered.filter(|c| self.command && self.current.as_ref() == Some(c)) {
+                    self.command = false;
+                    self.working = false;
+                    self.awaiting.remove(&chat_id);
+                    self.flush(&chat_id, cx);
+                }
                 if let Some((chat_id, outcome)) = ended {
                     self.notify_turn(&chat_id, outcome.as_deref(), window, cx);
                     self.turn_over(&chat_id, outcome.as_deref(), cx);
@@ -554,11 +567,11 @@ impl Shell {
             InboundEvent::Attached { recovery_state: Some(state), .. } | InboundEvent::RecoveryState { state, .. } => {
                 self.set_recovery(state.clone());
             }
-            InboundEvent::GoalState { goal_state, .. } => self.goal = Some(goal_state.clone()).filter(|g| g.active),
+            InboundEvent::GoalState { goal_state, .. } => self.goal = Some(goal_state.clone()).filter(Goal::shown),
             InboundEvent::TurnEnd { goal_state, .. } => {
                 self.working = false;
                 if let Some(goal) = goal_state {
-                    self.goal = Some(goal.clone()).filter(|g| g.active);
+                    self.goal = Some(goal.clone()).filter(Goal::shown);
                 }
                 self.refresh_context();
                 if std::mem::take(&mut self.joined_midway) {
@@ -850,6 +863,7 @@ impl Shell {
         if !here {
             return;
         }
+        self.command = text.starts_with('/') && !self.working;
         self.working = true;
         self.marked = None;
         if let Change::From(first) = self.transcript.push_user(&text, media, None) {

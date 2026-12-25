@@ -215,6 +215,13 @@ pub enum InboundEvent {
         /// Berkas yang dikirim agent.
         #[serde(default)]
         media_urls: Vec<Media>,
+        /// Balasan perintah seperti `/status`: tidak memulai atau mengakhiri
+        /// giliran, jadi tidak pernah disusul `turn_end`.
+        #[serde(default)]
+        side_channel: bool,
+        /// `text` berarti isinya bukan markdown.
+        #[serde(default)]
+        render_as: Option<String>,
     },
     /// A file the agent wrote, with a unified diff once the write finished.
     FileEdit {
@@ -312,6 +319,13 @@ pub struct Goal {
     pub objective: String,
     #[serde(default)]
     pub recap: String,
+}
+
+impl Goal {
+    /// Yang tertahan menunggu pengguna, jadi tetap perlu terlihat.
+    pub fn shown(&self) -> bool {
+        self.active || self.status == "blocked"
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
