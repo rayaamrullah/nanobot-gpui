@@ -51,7 +51,7 @@ pub fn workspace() -> Result<PathBuf> {
     match text.strip_prefix('~') {
         Some(rest) => {
             let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))?;
-            Ok(PathBuf::from(home).join(rest.trim_start_matches(['/', '\\'])))
+            Ok(rest.split(['/', '\\']).filter(|part| !part.is_empty()).fold(PathBuf::from(home), |path, part| path.join(part)))
         }
         None => Ok(PathBuf::from(text)),
     }

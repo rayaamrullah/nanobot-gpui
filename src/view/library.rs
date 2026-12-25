@@ -63,9 +63,7 @@ impl Shell {
     fn load_library(&mut self) {
         match self.library.as_ref().map(|l| l.room) {
             // Berkasnya ada di komputer server, yang tidak bisa dibaca dari sini.
-            Some(Room::Memory) if crate::remote::active().is_some() => {
-                self.on_memory(Err(tr!("Memori server jarak jauh tidak bisa dibuka dari sini. Kembali ke komputer ini lewat Setelan, lalu Server nanobot.", "Memory on a remote server cannot be opened here. Go back to this computer in Settings, under nanobot servers.").into()));
-            }
+            Some(Room::Memory) if crate::remote::active().is_some() => {}
             Some(Room::Memory) => self.cmd(Cmd::Memory),
             Some(Room::Skills) => self.cmd(Cmd::Skills),
             Some(Room::Usage) => self.cmd(Cmd::Usage),
@@ -188,7 +186,17 @@ impl Shell {
             .child(div().pt_1().pb_4().line_height(relative(1.5)).text_color(theme.muted_foreground).child(reading.note.clone()))
             .child(match &reading.body {
                 None => div().text_color(theme.muted_foreground).child(tr!("Memuat isi", "Loading contents")).into_any_element(),
-                Some(Err(err)) => div().text_color(theme.danger).child(err.clone()).into_any_element(),
+                Some(Err(err)) => {
+                    let name = reading.key.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_3()
+                        .child(div().text_color(theme.danger).child(err.clone()))
+                        .child(Button::new("reading-retry").small().label(tr!("Muat ulang", "Reload")).on_click(cx.listener(move |this, _, _, cx| this.read_skill(&name, cx))))
+                        .into_any_element()
+                }
                 Some(Ok(state)) => {
                     let shell = cx.entity().downgrade();
                     div()
@@ -236,6 +244,11 @@ impl Shell {
     fn render_memory(&self, library: &Library, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let page = div().child(self.page_title("Memory"));
+        if crate::remote::active().is_some() {
+            return page.child(div().pt_6().line_height(relative(1.5)).text_color(theme.muted_foreground).child(
+                tr!("Memori server jarak jauh tidak bisa dibuka dari sini. Kembali ke komputer ini lewat Setelan, lalu Server nanobot.", "Memory on a remote server cannot be opened here. Go back to this computer in Settings, under nanobot servers."),
+            ));
+        }
         let docs = match &library.docs {
             Some(Ok(docs)) => docs,
             other => return page.child(self.waiting_or(other.as_ref().and_then(|r| r.as_ref().err()), tr!("Memuat memori", "Loading memory"), cx)),

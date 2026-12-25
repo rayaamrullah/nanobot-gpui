@@ -270,15 +270,11 @@ impl Api {
     }
 
     async fn json(&self, path: &str) -> Result<Value> {
-        Ok(self
-            .http
-            .get(format!("{}{path}", self.base.trim_end_matches('/')))
-            .bearer_auth(&self.token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let ask = async {
+            let url = format!("{}{path}", self.base.trim_end_matches('/'));
+            self.http.get(url).bearer_auth(&self.token).send().await?.error_for_status()?.json().await
+        };
+        ask.await.map_err(|err: reqwest::Error| anyhow!(http_error(err.status().map(|s| s.as_u16()), err.is_connect() || err.is_timeout())))
     }
 
     fn creds(&self) -> session_ops::Creds<'_> {
@@ -1155,6 +1151,18 @@ fn move_error(err: &str) -> String {
     }
 }
 
+/// Sebab gagal memuat, sebagai lanjutan kalimat "... gagal dimuat: ". Galat
+/// aslinya memuat alamat lengkap, yang tidak berguna bagi pembacanya.
+fn http_error(status: Option<u16>, silent: bool) -> String {
+    match status {
+        Some(code @ (401 | 403)) => trf!("gateway menolak aksesnya ({code})", "the gateway denied access ({code})"),
+        Some(404) => tr!("tidak ditemukan di gateway (404)", "not found on the gateway (404)").to_string(),
+        Some(code) => trf!("gateway sedang bermasalah ({code})", "the gateway had a problem ({code})"),
+        None if silent => tr!("gateway tidak menjawab", "the gateway did not answer").to_string(),
+        None => tr!("jawaban gateway terputus atau tidak bisa dibaca", "the gateway's answer was cut off or unreadable").to_string(),
+    }
+}
+
 fn refused(err: &str) -> anyhow::Error {
     if err.contains("(status 404)") {
         anyhow!(tr!("Jadwal ini sudah tidak ada. Daftarnya sudah diperbarui.", "This schedule no longer exists. The list has been refreshed."))
@@ -1174,6 +1182,14 @@ fn refused(err: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_errors_name_the_cause_not_the_address() {
+        assert_eq!(http_error(Some(503), false), "gateway sedang bermasalah (503)");
+        assert!(http_error(Some(401), false).contains("menolak"));
+        assert!(http_error(Some(404), false).contains("(404)"));
+        assert_eq!(http_error(None, true), "gateway tidak menjawab");
+    }
 
     #[test]
     fn release_states_are_told_apart() {
