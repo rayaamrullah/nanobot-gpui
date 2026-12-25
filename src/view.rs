@@ -5,7 +5,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
     input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState},
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     message_scroller::{MessageScroller, MessageScrollerState},
     spinner::Spinner,
     text::{TextView, TextViewState, TextViewStyle},
@@ -18,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::activity::diff_lines;
 use crate::history::SessionSummary;
 use crate::look;
+use crate::session_ops::OwnedJob;
 use crate::menus::{self, MenuData, MenuItem, MenuKind};
 use crate::protocol::{InboundEvent, WorkspaceScope};
 use crate::transcript::{Block, Change, Step, StepState, Steps, Transcript};
@@ -36,6 +37,13 @@ enum SideRow {
     Topic(usize),
 }
 
+/// Dialog di atas jendela.
+enum Dialog {
+    Rename { key: String, input: Entity<InputState> },
+    /// `jobs` terisi kalau gateway menahan penghapusan karena jadwal.
+    Delete { key: String, title: SharedString, jobs: Vec<OwnedJob> },
+}
+
 pub struct Shell {
     tx: UnboundedSender<Cmd>,
     link: Link,
@@ -49,6 +57,9 @@ pub struct Shell {
     opening: bool,
     loading: bool,
     load_error: Option<String>,
+    /// Kursor pesan yang lebih lama, dan apakah sedang dimuat.
+    older: Option<String>,
+    loading_older: bool,
     working: bool,
     /// Topik dibuka saat agent sedang bekerja: event bisa terlewat atau dobel,
     /// jadi riwayatnya dimuat ulang saat giliran itu selesai.
@@ -72,7 +83,10 @@ pub struct Shell {
     error: Option<String>,
     /// Kunci dan judul topik yang baru diarsipkan, untuk diurungkan.
     archived: Option<(String, SharedString)>,
+    dialog: Option<Dialog>,
+    dialog_focus: FocusHandle,
     _subs: Vec<Subscription>,
+    _dialog_sub: Option<Subscription>,
     _search_sub: Option<Subscription>,
 }
 
@@ -124,6 +138,8 @@ impl Shell {
             opening: false,
             loading: false,
             load_error: None,
+            older: None,
+            loading_older: false,
             working: false,
             joined_midway: false,
             transcript: Transcript::default(),
@@ -141,6 +157,9 @@ impl Shell {
             search_ix: 0,
             error: None,
             archived: None,
+            dialog: None,
+            dialog_focus: cx.focus_handle(),
+            _dialog_sub: None,
             _subs: subs,
             _search_sub: None,
         }
@@ -186,15 +205,49 @@ impl Shell {
                 self.opening = false;
                 self.working = true;
             }
-            UiEvent::History { chat_id, events, active } => {
+            UiEvent::History { chat_id, page } => {
                 if self.current.as_deref() == Some(chat_id.as_str()) {
                     self.loading = false;
-                    self.working = active;
-                    self.joined_midway = active;
-                    self.transcript = Transcript::from_events(&events, active);
+                    self.working = page.active;
+                    self.joined_midway = page.active;
+                    self.older = page.older;
+                    self.loading_older = false;
+                    self.transcript = self.history(&page.events, page.active);
                     self.reset(cx);
                 }
             }
+            UiEvent::Older { chat_id, before, page } => {
+                // Topik sudah diganti atau dimuat ulang: halaman ini tidak cocok lagi.
+                if self.current.as_deref() == Some(chat_id.as_str()) && self.older.as_deref() == Some(before.as_str()) {
+                    self.loading_older = false;
+                    if let Some(page) = page {
+                        self.older = page.older;
+                        let older = self.history(&page.events, false);
+                        let added = self.transcript.prepend(older);
+                        let texts: Vec<_> = (0..added).map(|i| self.text_state(i, cx)).collect();
+                        self.texts.splice(0..0, texts);
+                        self.scroller.update(cx, |s, cx| {
+                            s.prepend(added, cx);
+                        });
+                    }
+                    if !self.texts.is_empty() {
+                        self.remeasure(0, cx);
+                    }
+                }
+            }
+            UiEvent::Deleted(key) => {
+                if self.session().is_some_and(|s| s.key == key) {
+                    self.new_topic(&NewTopic, window, cx);
+                }
+                self.sessions.retain(|s| s.key != key);
+                self.rebuild_rows();
+            }
+            UiEvent::DeleteBlocked { key, jobs } => {
+                let title = self.sessions.iter().find(|s| s.key == key).map(|s| one_line(&s.title)).unwrap_or_default();
+                self.dialog = Some(Dialog::Delete { key, title, jobs });
+                self.dialog_focus.focus(window, cx);
+            }
+            UiEvent::Forked(chat_id) => self.open(chat_id, window, cx),
             UiEvent::HistoryFailed { chat_id, message } => {
                 if self.current.as_deref() == Some(chat_id.as_str()) {
                     self.loading = false;
@@ -248,6 +301,15 @@ impl Shell {
                 self.error = Some(gateway_error(detail.as_deref(), reason.as_deref()));
                 self.opening = false;
             }
+            // Percakapan aplikasi chat tidak dialirkan ke sini; isinya dibaca
+            // lagi setelah gateway menyimpannya.
+            InboundEvent::SessionUpdated { scope: Some(scope), .. }
+                if scope == "thread" && !self.working && self.session().is_some_and(|s| s.channel.is_some()) =>
+            {
+                if let Some(chat) = self.current.clone() {
+                    self.cmd(Cmd::Open(chat));
+                }
+            }
             InboundEvent::SessionUpdated { workspace_scope: Some(scope), .. } => {
                 if let Some(session) = self.sessions.iter_mut().find(|s| Some(&s.chat_id) == self.current.as_ref()) {
                     session.workspace_scope = Some(scope.clone());
@@ -270,6 +332,14 @@ impl Shell {
     }
 
     // ------------------------------------------------------- transkrip
+
+    fn history(&self, events: &[InboundEvent], active: bool) -> Transcript {
+        if self.current.as_deref().is_some_and(|c| c.starts_with("channel.")) {
+            Transcript::from_channel(events, active)
+        } else {
+            Transcript::from_events(events, active)
+        }
+    }
 
     fn text_state(&self, index: usize, cx: &mut Context<Self>) -> Option<Entity<TextViewState>> {
         match &self.transcript.blocks[index] {
@@ -314,6 +384,8 @@ impl Shell {
         self.close_search(window, cx);
         if self.current.as_deref() != Some(chat_id.as_str()) {
             self.current = Some(chat_id.clone());
+            self.older = None;
+            self.loading_older = false;
             self.transcript = Transcript::default();
             self.reset(cx);
             self.working = false;
@@ -329,6 +401,8 @@ impl Shell {
     fn new_topic(&mut self, _: &NewTopic, window: &mut Window, cx: &mut Context<Self>) {
         self.close_search(window, cx);
         self.current = None;
+        self.older = None;
+        self.loading_older = false;
         self.loading = false;
         self.load_error = None;
         self.working = false;
@@ -484,6 +558,110 @@ impl Shell {
         cx.notify();
     }
 
+    fn ask_rename(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.iter().find(|s| s.key == key) else { return };
+        let title = one_line(&session.title);
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Nama topik"));
+        input.update(cx, |s, cx| {
+            s.insert(title, window, cx);
+            s.select_all(window, cx);
+            s.focus(window, cx);
+        });
+        self._dialog_sub = Some(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.confirm_dialog(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        }));
+        self.dialog = Some(Dialog::Rename { key, input });
+        cx.notify();
+    }
+
+    fn ask_delete(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.iter().find(|s| s.key == key) else { return };
+        self.dialog = Some(Dialog::Delete { key, title: one_line(&session.title), jobs: Vec::new() });
+        self.dialog_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self._dialog_sub = None;
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        match &self.dialog {
+            Some(Dialog::Rename { key, input }) => {
+                let title = input.read(cx).value().trim().to_string();
+                if title.is_empty() {
+                    return;
+                }
+                let key = key.clone();
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.key == key) {
+                    session.title = title.clone();
+                }
+                self.cmd(Cmd::Rename(key, title));
+            }
+            Some(Dialog::Delete { key, jobs, .. }) => {
+                let cmd = Cmd::Delete { key: key.clone(), jobs: jobs.iter().map(|j| j.id.clone()).collect() };
+                self.cmd(cmd);
+            }
+            None => return,
+        }
+        self.close_dialog(window, cx);
+    }
+
+    /// Cabangkan topik; `at` blok terakhir yang ikut, atau seluruh topik.
+    fn fork(&mut self, chat_id: String, at: Option<usize>, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.iter().find(|s| s.chat_id == chat_id) else { return };
+        let title = format!("Cabang: {}", one_line(&session.title));
+        let (last, after) = at.map_or((None, 0), |i| self.transcript.fork_point(i));
+        self.cmd(Cmd::Fork { chat_id, title, last, after });
+        cx.notify();
+    }
+
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        if self.loading_older {
+            return;
+        }
+        if let (Some(chat_id), Some(before)) = (self.current.clone(), self.older.clone()) {
+            self.loading_older = true;
+            self.cmd(Cmd::Older { chat_id, before });
+            cx.notify();
+        }
+    }
+
+    /// Menu yang sama untuk klik kanan di daftar dan tombol di atas transkrip.
+    fn topic_menu(menu: PopupMenu, shell: WeakEntity<Self>, session: &SessionSummary, pinned: bool) -> PopupMenu {
+        let item = |label: &'static str, act: fn(&mut Self, &SessionSummary, &mut Window, &mut Context<Self>)| {
+            let (shell, session) = (shell.clone(), session.clone());
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let _ = shell.update(cx, |this, cx| act(this, &session, window, cx));
+            })
+        };
+        let menu = if pinned {
+            menu.item(item("Lepas sematan", |this, s, _, _| this.cmd(Cmd::Pin(s.key.clone(), false))))
+        } else {
+            menu.item(item("Sematkan", |this, s, _, _| this.cmd(Cmd::Pin(s.key.clone(), true))))
+        };
+        let menu = menu.item(item("Ganti nama", |this, s, window, cx| this.ask_rename(s.key.clone(), window, cx)));
+        // Gateway menolak mencabangkan dan menghapus percakapan aplikasi chat.
+        let own = session.channel.is_none();
+        let menu = if own {
+            menu.item(item("Cabangkan", |this, s, _, cx| this.fork(s.chat_id.clone(), None, cx)))
+        } else {
+            menu
+        };
+        let menu = menu.item(item("Arsipkan", |this, s, window, cx| this.archive(s.key.clone(), window, cx)));
+        if own {
+            menu.separator().item(item("Hapus", |this, s, window, cx| this.ask_delete(s.key.clone(), window, cx)))
+        } else {
+            menu
+        }
+    }
+
     fn rebuild_rows(&mut self) {
         let today = chrono::Local::now().date_naive();
         let mut rows = Vec::new();
@@ -553,15 +731,12 @@ impl Shell {
                                     .child(one_line(&session.title)),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| this.open(chat.clone(), window, cx)))
-                            .context_menu(move |menu, _, _| {
-                                let (a, b) = (shell.clone(), shell.clone());
-                                let (ka, kb) = (key.clone(), key.clone());
-                                menu.item(PopupMenuItem::new(if pinned { "Lepas sematan" } else { "Sematkan" }).on_click(move |_, _, cx| {
-                                    let _ = a.update(cx, |this, _| this.cmd(Cmd::Pin(ka.clone(), !pinned)));
-                                }))
-                                .item(PopupMenuItem::new("Arsipkan").on_click(move |_, window, cx| {
-                                    let _ = b.update(cx, |this, cx| this.archive(kb.clone(), window, cx));
-                                }))
+                            .children(session.channel.clone().map(|name| {
+                                div().flex_none().pl_2().text_xs().text_color(theme.muted_foreground).child(name)
+                            }))
+                            .context_menu({
+                                let session = session.clone();
+                                move |menu, _, _| Self::topic_menu(menu, shell.clone(), &session, pinned)
                             }),
                     )
                     .into_any_element()
@@ -661,6 +836,18 @@ impl Shell {
     fn render_block(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(block) = self.transcript.blocks.get(index) else { return div().into_any_element() };
         let theme = cx.theme();
+        let can_fork = !self.working && self.session().is_some_and(|s| s.channel.is_none());
+        let older = (index == 0 && self.older.is_some()).then(|| {
+            div().pt_3().flex().justify_center().child(
+                Button::new("older")
+                    .ghost()
+                    .small()
+                    .text_color(theme.muted_foreground)
+                    .label(if self.loading_older { "Memuat pesan lama" } else { "Muat pesan lama" })
+                    .disabled(self.loading_older)
+                    .on_click(cx.listener(|this, _, _, cx| this.load_older(cx))),
+            )
+        });
         let body = match block {
             Block::User(text) => div()
                 .pt_5()
@@ -716,9 +903,27 @@ impl Shell {
                             div()
                                 .h_6()
                                 .ml(px(-5.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .opacity(0.)
                                 .group_hover("answer", |d| d.opacity(1.))
-                                .child(Clipboard::new(("copy", index)).tooltip("Salin jawaban").value(text.clone())),
+                                .child(Clipboard::new(("copy", index)).tooltip("Salin jawaban").value(text.clone()))
+                                .when(can_fork && self.transcript.closes_turn(index), |d| {
+                                    d.child(
+                                        Button::new(("fork", index))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::from(IconName::GitBranch))
+                                            .tooltip("Cabangkan dari sini")
+                                            .accessibility_label("Cabangkan dari sini")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(chat) = this.current.clone() {
+                                                    this.fork(chat, Some(index), cx);
+                                                }
+                                            })),
+                                    )
+                                }),
                         )
                     })
                     .into_any_element()
@@ -732,7 +937,7 @@ impl Shell {
             .w_full()
             .flex()
             .justify_center()
-            .child(div().w_full().max_w(look::COLUMN).px_6().py_1p5().child(body))
+            .child(div().w_full().max_w(look::COLUMN).px_6().py_1p5().children(older).child(body))
             .into_any_element()
     }
 
@@ -1019,6 +1224,7 @@ impl Shell {
                     menu
                 })
         };
+        let channel = self.session().and_then(|s| s.channel.clone());
         let send = if self.working && empty {
             Button::new("stop")
                 .small()
@@ -1149,8 +1355,13 @@ impl Shell {
                                     .items_center()
                                     .gap_1()
                                     .text_color(theme.muted_foreground)
-                                    .child(project)
-                                    .child(access)
+                                    .map(|d| match channel {
+                                        // Proyek dan aksesnya milik gateway, tidak bisa diubah dari sini.
+                                        Some(name) => d.child(
+                                            div().pl_2().text_xs().child(format!("Balasan hanya muncul di sini, tidak terkirim ke {name}")),
+                                        ),
+                                        None => d.child(project).child(access),
+                                    })
                                     .child(div().flex_1())
                                     .child(model)
                                     .child(send),
@@ -1254,6 +1465,86 @@ impl Shell {
                             }))
                     })),
             )
+    }
+
+    fn render_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let theme = cx.theme();
+        let dialog = self.dialog.as_ref()?;
+        let head = |text: String| div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(text);
+        let panel = match dialog {
+            Dialog::Rename { input, .. } => div()
+                .child(head("Ganti nama topik".into()))
+                .child(div().mt_3().child(Input::new(input).aria_label("Nama topik"))),
+            Dialog::Delete { title, jobs, .. } => div()
+                .child(head(if jobs.is_empty() { "Hapus topik ini?".into() } else { format!("Hapus juga {} jadwalnya?", jobs.len()) }))
+                .child(
+                    div().mt_2().text_color(theme.muted_foreground).child(if jobs.is_empty() {
+                        format!("Seluruh isi \"{title}\" akan hilang dan tidak bisa dikembalikan. Kalau hanya ingin merapikan daftar, arsipkan saja.")
+                    } else {
+                        format!("Jadwal ini menempel pada \"{title}\" dan akan berhenti bersama topiknya:")
+                    }),
+                )
+                .children(jobs.iter().map(|job| {
+                    div().mt_1p5().truncate().child(if job.name.is_empty() { job.id.clone() } else { job.name.clone() })
+                })),
+        };
+        let confirm = match dialog {
+            Dialog::Rename { input, .. } => Button::new("dialog-ok")
+                .primary()
+                .label("Simpan")
+                .disabled(input.read(cx).value().trim().is_empty()),
+            Dialog::Delete { jobs, .. } => {
+                Button::new("dialog-ok").danger().label(if jobs.is_empty() { "Hapus topik" } else { "Hapus topik dan jadwal" })
+            }
+        };
+        Some(
+            div()
+                .id("dialog-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(black().opacity(if theme.is_dark() { 0.45 } else { 0.18 }))
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(140.))
+                .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx)))
+                .child(
+                    div()
+                        .id("dialog")
+                        .track_focus(&self.dialog_focus)
+                        .w(px(420.))
+                        .max_w(relative(0.92))
+                        .p_5()
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .shadow_xl()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                            this.close_dialog(window, cx);
+                            cx.stop_propagation();
+                        }))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.close_dialog(window, cx);
+                            }
+                        }))
+                        .child(panel)
+                        .child(
+                            div()
+                                .mt_5()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(Button::new("dialog-cancel").ghost().label("Batal").on_click(
+                                    cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
+                                ))
+                                .child(confirm.on_click(cx.listener(|this, _, window, cx| this.confirm_dialog(window, cx)))),
+                        ),
+                ),
+        )
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1369,7 +1660,17 @@ impl Render for Shell {
                                             cx.notify();
                                         })),
                                 )
-                                .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(title)),
+                                .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(title))
+                                .children(self.session().cloned().map(|session| {
+                                    let (shell, pinned) = (cx.entity().downgrade(), self.pinned.contains(&session.key));
+                                    Button::new("topic-menu")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::from(IconName::Ellipsis))
+                                        .tooltip("Kelola topik")
+                                        .accessibility_label("Kelola topik")
+                                        .dropdown_menu(move |menu, _, _| Self::topic_menu(menu, shell.clone(), &session, pinned))
+                                })),
                         ),
                     )
                     .child(self.render_body(cx))
@@ -1386,6 +1687,7 @@ impl Render for Shell {
                     .child(self.render_composer(cx)),
             )
             .children(self.search.clone().map(|input| self.render_search(&input, cx)))
+            .when(self.dialog.is_some(), |d| d.children(self.render_dialog(cx)))
     }
 }
 

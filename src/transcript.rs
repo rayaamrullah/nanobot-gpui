@@ -88,12 +88,72 @@ impl Transcript {
     pub fn from_events(events: &[InboundEvent], active: bool) -> Self {
         let mut out = Self::default();
         for event in events {
-            out.apply(event);
+            match event {
+                // Di riwayat tidak ada gema: tiap pesan dihitung, juga yang kembar,
+                // karena titik cabang ditentukan dari jumlah pesan.
+                InboundEvent::UserMessage { text, .. } => {
+                    out.push_user(if text.trim().is_empty() { "(lampiran)" } else { text });
+                }
+                _ => {
+                    out.apply(event);
+                }
+            }
         }
         if !active {
             out.settle();
         }
         out
+    }
+
+    /// Riwayat aplikasi chat tidak punya penanda akhir giliran. Di sana pesan
+    /// tanpa `kind` selalu jawaban jadi, jadi giliran ditutup di situ; kalau
+    /// tidak, pesan pendek yang beruntun terlipat ke dalam langkah berikutnya.
+    pub fn from_channel(events: &[InboundEvent], active: bool) -> Self {
+        let mut out = Self::default();
+        for chunk in events.split_inclusive(|e| {
+            matches!(e, InboundEvent::Message { kind: None, text, tool_events, .. } if !text.trim().is_empty() && tool_events.is_empty())
+        }) {
+            out.append(Self::from_events(chunk, false));
+        }
+        if active {
+            out.turn_start = out.blocks.iter().rposition(|b| matches!(b, Block::User(_))).map_or(out.blocks.len(), |i| i + 1);
+        }
+        out
+    }
+
+    fn append(&mut self, next: Self) {
+        self.blocks.extend(next.blocks);
+        self.turn_start = self.blocks.len();
+    }
+
+    /// Sisipkan halaman yang lebih lama di depan; hasilnya jumlah blok baru.
+    pub fn prepend(&mut self, mut older: Transcript) -> usize {
+        // Batas halaman bisa jatuh di tengah satu rangkaian langkah.
+        if let (Some(Block::Steps(_)), Some(Block::Steps(new))) = (older.blocks.last(), self.blocks.first_mut()) {
+            if let Some(Block::Steps(old)) = older.blocks.pop() {
+                new.items.splice(0..0, old.items);
+            }
+        }
+        let added = older.blocks.len();
+        self.blocks.splice(0..0, older.blocks);
+        self.turn_start += added;
+        added
+    }
+
+    /// Untuk mencabangkan setelah blok ini: pesan pengguna terakhir sampai di
+    /// situ, dan berapa pesan pengguna sesudahnya.
+    pub fn fork_point(&self, index: usize) -> (Option<String>, usize) {
+        let user = |b: &Block| match b {
+            Block::User(text) => Some(text.clone()),
+            _ => None,
+        };
+        let split = (index + 1).min(self.blocks.len());
+        (self.blocks[..split].iter().rev().find_map(user), self.blocks[split..].iter().filter_map(user).count())
+    }
+
+    /// Jawaban penutup sebuah giliran, bukan teks di tengah pekerjaan.
+    pub fn closes_turn(&self, index: usize) -> bool {
+        matches!(self.blocks.get(index + 1), None | Some(Block::User(_)))
     }
 
     pub fn push_user(&mut self, text: &str) -> Change {
@@ -437,5 +497,32 @@ mod tests {
         let Block::Steps(s) = &t.blocks[1] else { panic!() };
         assert_eq!((s.items.len(), s.items[0].added, s.items[0].deleted), (1, 3, 1));
         assert!(s.items[0].diff.is_some());
+    }
+
+    #[test]
+    fn older_page_goes_in_front_and_joins_split_steps() {
+        let mut now = Transcript::from_events(&[tool("2", "end"), end("beres"), done()], false);
+        let older = Transcript::from_events(&[user("halo"), tool("1", "end")], false);
+        assert_eq!(now.prepend(older), 1);
+        assert_eq!(now.blocks.len(), 3);
+        let Block::Steps(steps) = &now.blocks[1] else { panic!() };
+        assert_eq!(steps.items.len(), 2);
+        assert_eq!(now.turn_start, now.blocks.len());
+    }
+
+    #[test]
+    fn channel_messages_without_turn_ends_stay_visible() {
+        let note = |t: &str| ev(json!({"event":"message","text":t}));
+        let t = Transcript::from_channel(&[note("cadangan ok"), tool("1", "end"), note("tidak berubah"), note("tidak berubah")], false);
+        let shown = t.blocks.iter().filter(|b| matches!(b, Block::Answer { .. })).count();
+        assert_eq!((shown, t.blocks.len()), (3, 4));
+    }
+
+    #[test]
+    fn fork_point_counts_repeated_messages() {
+        let t = Transcript::from_events(&[user("lanjut"), user("lanjut"), end("ok"), done(), user("lagi")], false);
+        assert_eq!(t.fork_point(2), (Some("lanjut".into()), 1));
+        assert!(t.closes_turn(2));
+        assert_eq!(t.fork_point(9), (Some("lagi".into()), 0));
     }
 }

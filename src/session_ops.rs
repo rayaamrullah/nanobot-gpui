@@ -156,8 +156,28 @@ pub fn archive_payload(session_key: &str, archived: bool) -> Value {
 }
 
 /// `session.delete` payload.
-pub fn delete_payload(session_key: &str) -> Value {
-    json!({ "key": session_key })
+pub fn delete_payload(session_key: &str, confirmed: &[String]) -> Value {
+    json!({ "key": session_key, "confirmed_automation_ids": confirmed })
+}
+
+/// An automation that would be deleted together with its session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedJob {
+    pub id: String,
+    pub name: String,
+}
+
+/// The automations standing in the way of a delete; empty when it went through.
+pub fn blocking_jobs(result: &Value) -> Vec<OwnedJob> {
+    if result.get("blocked_by_automations").and_then(Value::as_bool) != Some(true) {
+        return Vec::new();
+    }
+    let text = |job: &Value, field: &str| job.get(field).and_then(Value::as_str).unwrap_or("").to_string();
+    result
+        .get("automations")
+        .and_then(Value::as_array)
+        .map(|jobs| jobs.iter().map(|job| OwnedJob { id: text(job, "id"), name: text(job, "name") }).collect())
+        .unwrap_or_default()
 }
 
 /// `fork_chat` frame. `source_chat_id` is the bare chat id, not the session key.
@@ -342,7 +362,15 @@ impl<'a, T: Transport> SessionOps<'a, T> {
         let mut state = fetch_sidebar_state(&self.creds).await?;
         state.set_title(session_key, title);
         mutate(self.transport, "sidebar.update", sidebar_update_payload(&state)).await?;
-        Ok(())
+        // Tab WebUI yang terbuka menulis ulang state ini begitu berubah, dan
+        // membuang nama topik yang belum ada di daftarnya.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let kept = fetch_sidebar_state(&self.creds).await?.title_overrides().contains_key(session_key);
+        if kept || title.trim().is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!("Nama tidak tersimpan karena ditimpa WebUI yang sedang terbuka. Muat ulang tab WebUI, lalu coba lagi."))
+        }
     }
 
     pub async fn pin(&self, session_key: &str, pinned: bool) -> Result<()> {
@@ -359,25 +387,15 @@ impl<'a, T: Transport> SessionOps<'a, T> {
         Ok(())
     }
 
-    /// Delete a session. A session that still owns automations is refused by
-    /// the gateway; that comes back as an error, not a silent no-op.
-    pub async fn delete(&self, session_key: &str) -> Result<()> {
-        let result = mutate(
-            self.transport,
-            "session.delete",
-            delete_payload(session_key),
-        )
-        .await?;
-        if result
-            .get("blocked_by_automations")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Err(anyhow!(
-                "session still owns automations; delete them before the session"
-            ));
+    /// Delete a session. While it owns automations outside `confirmed`, nothing
+    /// is deleted and those automations are returned.
+    pub async fn delete(&self, session_key: &str, confirmed: &[String]) -> Result<Vec<OwnedJob>> {
+        let result = mutate(self.transport, "session.delete", delete_payload(session_key, confirmed)).await?;
+        let jobs = blocking_jobs(&result);
+        if jobs.is_empty() && result.get("deleted").and_then(Value::as_bool) != Some(true) {
+            return Err(anyhow!("Topik tidak terhapus. Muat ulang lalu coba lagi."));
         }
-        Ok(())
+        Ok(jobs)
     }
 
     /// Fork a session at `before_user_index` and return the new chat id.
@@ -438,6 +456,15 @@ impl<'a, T: Transport> SessionOps<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_delete_names_its_automations() {
+        let jobs = blocking_jobs(&json!({"deleted": false, "blocked_by_automations": true,
+            "automations": [{"id": "j1", "name": "laporan"}]}));
+        assert_eq!(jobs, vec![OwnedJob { id: "j1".into(), name: "laporan".into() }]);
+        assert!(blocking_jobs(&json!({"deleted": true})).is_empty());
+    }
+
 
     fn state() -> SidebarState {
         SidebarState::from_json(json!({
@@ -500,7 +527,7 @@ mod tests {
         assert_eq!(frame["action"], json!("sidebar.update"));
         assert_eq!(frame["request_id"], json!("r1"));
 
-        assert_eq!(delete_payload("websocket:a"), json!({"key": "websocket:a"}));
+        assert_eq!(delete_payload("websocket:a", &[]), json!({"key": "websocket:a", "confirmed_automation_ids": []}));
 
         let fork = fork_frame("r2", "abc", 3, "Cabang");
         assert_eq!(fork["type"], json!("fork_chat"));

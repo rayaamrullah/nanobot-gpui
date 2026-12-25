@@ -33,6 +33,9 @@ pub struct SessionSummary {
     /// The part after `websocket:` — what `attach` expects.
     #[serde(default)]
     pub chat_id: String,
+    /// `Signal`, `Telegram`, ... for a conversation that lives in a chat app.
+    #[serde(default)]
+    pub channel: Option<String>,
     #[serde(default)]
     pub title: String,
     /// ISO timestamp, kept as text; nothing here parses dates.
@@ -69,6 +72,11 @@ struct SessionList {
 struct RawSession {
     #[serde(default)]
     key: String,
+    /// Only chat-app rows carry it; their id cannot be derived by cutting a prefix.
+    #[serde(default)]
+    chat_id: String,
+    #[serde(default)]
+    kind: String,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -120,8 +128,54 @@ fn authorized(request: reqwest::RequestBuilder, api_token: &str) -> reqwest::Req
     }
 }
 
+/// Chat id and, for a chat-app conversation, the app's name.
+fn identity(raw: &RawSession) -> Option<(String, Option<String>)> {
+    if let Some(id) = raw.key.strip_prefix("websocket:") {
+        return (!id.is_empty()).then(|| (id.to_string(), None));
+    }
+    if raw.kind != "channel" || raw.chat_id.is_empty() {
+        return None;
+    }
+    // `telegram.kedua:123` is a second bot of the same app.
+    let app = raw.key.split([':', '.']).next()?;
+    let mut chars = app.chars();
+    let name = chars.next()?.to_uppercase().chain(chars).collect();
+    Some((raw.chat_id.clone(), Some(name)))
+}
+
+/// The session key behind a chat id. Chat-app ids are `channel.` plus the key
+/// in unpadded base64url.
+pub fn session_key(chat_id: &str) -> String {
+    chat_id
+        .strip_prefix("channel.")
+        .and_then(decode_base64url)
+        .unwrap_or_else(|| format!("websocket:{chat_id}"))
+}
+
+fn decode_base64url(text: &str) -> Option<String> {
+    let (mut bits, mut have, mut out) = (0u32, 0, Vec::new());
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Percent-encode a path segment. `websocket:<id>` must become `websocket%3A<id>`.
-fn encode_segment(value: &str) -> String {
+pub fn encode_segment(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -156,10 +210,7 @@ pub async fn list_sessions(api_url: &str, api_token: &str) -> Result<Vec<Session
         .sessions
         .into_iter()
         .filter_map(|raw| {
-            let chat_id = raw.key.strip_prefix("websocket:")?.to_string();
-            if chat_id.is_empty() {
-                return None;
-            }
+            let (chat_id, channel) = identity(&raw)?;
             let title = if !raw.title.trim().is_empty() {
                 raw.title
             } else if !raw.preview.trim().is_empty() {
@@ -170,6 +221,7 @@ pub async fn list_sessions(api_url: &str, api_token: &str) -> Result<Vec<Session
             Some(SessionSummary {
                 key: raw.key,
                 chat_id,
+                channel,
                 title,
                 updated_at: raw.updated_at,
                 archived: raw.archived,
@@ -304,6 +356,25 @@ pub fn messages_from_events(events: &[ThreadEvent]) -> Vec<HistoryMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_app_rows_keep_their_own_id() {
+        let row = |v| identity(&serde_json::from_value(v).unwrap());
+        assert_eq!(row(serde_json::json!({"key":"websocket:a1"})), Some(("a1".into(), None)));
+        assert_eq!(
+            row(serde_json::json!({"key":"telegram.dua:9","kind":"channel","chat_id":"channel.x"})),
+            Some(("channel.x".into(), Some("Telegram".into())))
+        );
+        assert_eq!(row(serde_json::json!({"key":"cron:9"})), None);
+    }
+
+    #[test]
+    fn chat_ids_lead_back_to_the_session_key() {
+        assert_eq!(session_key("a1"), "websocket:a1");
+        assert_eq!(session_key("channel.c2lnbmFsOisxMjM"), "signal:+123");
+        assert_eq!(session_key("channel.dGVsZWdyYW06OQ"), "telegram:9");
+    }
+
 
     fn event(name: &str, text: &str, turn: &str) -> ThreadEvent {
         ThreadEvent {

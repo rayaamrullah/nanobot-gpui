@@ -220,6 +220,9 @@ pub enum InboundEvent {
     SessionUpdated {
         #[serde(default)]
         chat_id: String,
+        /// `thread` means the stored conversation changed without live events.
+        #[serde(default)]
+        scope: Option<String>,
         #[serde(default)]
         workspace_scope: Option<WorkspaceScope>,
     },
@@ -412,8 +415,7 @@ mod tests {
         match event {
             InboundEvent::SessionUpdated {
                 chat_id,
-                workspace_scope: Some(scope),
-            } => {
+                workspace_scope: Some(scope), .. } => {
                 assert_eq!(chat_id, "c1");
                 assert_eq!(scope.project_path, r"C:\Users\Budi");
                 assert_eq!(scope.access_mode, "restricted");
