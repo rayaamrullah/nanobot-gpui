@@ -189,7 +189,7 @@ impl Shell {
             // Diagram selesai digambar: tinggi barisnya berubah.
             cx.observe_global::<crate::diagram::Diagrams>(|this, cx| {
                 this.scroller.update(cx, |s, cx| {
-                    let at_end = s.is_following_tail() || !s.is_scrolled_up();
+                    let at_end = s.is_following_tail();
                     s.remeasure(cx);
                     if at_end {
                         s.scroll_to_end(cx);

@@ -25,12 +25,14 @@ const MAX_SOURCE: usize = 50 * 1024;
 const MAX_SIDE: f32 = 4096.;
 
 /// Warna diagram mengikuti `look.rs`, supaya menyatu dengan jawaban.
-const LIGHT: &str = r##"{"schema_version":2,"extends":"studio","form":{"radius":7,"elevation":"flat"},
+const LIGHT: &str = r##"{"schema_version":2,"extends":"studio","form":{"radius":7,"elevation":"flat"},"typography":{"sans":["Segoe UI","Arial","sans-serif"]},
 "appearances":{"light":{"seed":{"canvas":"#fdfefd","surface":"#ffffff","ink":"#1b2421","accent":"#1d6b57"},
+"roles":{"surface.container":"#f1f5f3","stroke.border":"#8a9691","stroke.connector":"#4c5a55","text.muted":"#4c5a55"},
 "data":{"ink":["#1d6b57","#2563eb","#b45309","#7c3aed","#be123c","#0369a1","#4d7c0f","#a21caf","#9a3412","#4338ca"],
 "fill":["#a9d8c7","#bfdbfe","#fde68a","#ddd6fe","#fecdd3","#bae6fd","#d9f99d","#f5d0fe","#fed7aa","#c7d2fe"],"fill_ink":"#1b2421"}}}}"##;
-const DARK: &str = r##"{"schema_version":2,"extends":"studio","form":{"radius":7,"elevation":"flat"},
+const DARK: &str = r##"{"schema_version":2,"extends":"studio","form":{"radius":7,"elevation":"flat"},"typography":{"sans":["Segoe UI","Arial","sans-serif"]},
 "appearances":{"dark":{"seed":{"canvas":"#171b1a","surface":"#202625","ink":"#e6ecea","accent":"#7accb1"},
+"roles":{"surface.container":"#1b201f","stroke.border":"#5f6d69","stroke.connector":"#93a19c","text.muted":"#a3b0ac"},
 "data":{"ink":["#7accb1","#60a5fa","#fbbf24","#a78bfa","#fb7185","#38bdf8","#a3e635","#e879f9","#fb923c","#818cf8"],
 "fill":["#2f6a58","#223d5c","#5c3d12","#341f5c","#61192c","#0e4266","#2e4a14","#581c66","#5e2b14","#2a327c"],"fill_ink":"#f1f5f9"}}}}"##;
 
@@ -97,7 +99,9 @@ pub fn clear(window: &mut Window, cx: &mut App) {
 
 fn render(source: &SharedString, window: &mut Window, cx: &mut App) -> AnyElement {
     let key = (source.clone(), cx.theme().mode.is_dark());
-    if !cx.default_global::<Diagrams>().0.contains_key(&key) {
+    // Dibaca saja: `default_global` memberi tahu pengamat setiap kali dipanggil,
+    // dan di sini itu berarti menggulir ulang di setiap lukisan.
+    if !cx.try_global::<Diagrams>().is_some_and(|d| d.0.contains_key(&key)) {
         request(key.clone(), window.scale_factor(), cx);
     }
     let theme = cx.theme();
@@ -176,7 +180,7 @@ fn request(key: Key, scale: f32, cx: &mut App) {
         };
         let _ = cx.update(|cx| {
             // Kalau topiknya sudah ditutup, hasilnya dibuang.
-            if cx.default_global::<Diagrams>().0.contains_key(&key) {
+            if cx.try_global::<Diagrams>().is_some_and(|d| d.0.contains_key(&key)) {
                 cx.global_mut::<Diagrams>().0.insert(key, entry);
             }
         });
@@ -216,7 +220,11 @@ fn svg(source: &str, dark: bool) -> Option<String> {
             .with_background(Color::TRANSPARENT)
             .with_native_theme(ThemeSelection::compiled(theme));
         match Renderer::new().render(RenderRequest::svg(source, OperationControl::new(), request)) {
-            Ok(RenderOutput::Svg(Some(out))) => Some(out.svg().to_string()),
+            Ok(RenderOutput::Svg(Some(out))) => {
+                // Kotak label diukur dengan perkiraan; huruf yang sedikit lebih
+                // lebar jangan sampai terpotong.
+                Some(out.svg().replace("overflow:hidden", "overflow:visible"))
+            },
             Ok(_) => None,
             Err(err) => {
                 #[cfg(test)]
@@ -312,6 +320,9 @@ mod tests {
                 let svg = svg(source, dark).unwrap_or_else(|| panic!("gagal: {source}"));
                 assert!(natural_size(&svg).is_some(), "{source}");
                 assert!(!svg.contains("<foreignObject"), "{source}");
+                if let Ok(dir) = std::env::var("NANOBOT_DUMP") {
+                    std::fs::write(format!("{dir}/{}-{dark}.svg", source.split_whitespace().next().unwrap()), &svg).unwrap();
+                }
             }
         }
         assert!(svg("bukan diagram", false).is_none());
