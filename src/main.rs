@@ -10,6 +10,7 @@ mod find;
 mod gateway;
 #[allow(dead_code)]
 mod history;
+mod jobs;
 mod look;
 #[allow(dead_code)]
 mod menus;

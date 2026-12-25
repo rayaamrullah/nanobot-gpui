@@ -9,10 +9,12 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::attach::{self, Attachment, Source};
 use crate::find::{self, Found};
+use crate::jobs::{self, Job};
 use crate::gateway::{self, Connection};
 use crate::history::{self, SessionSummary};
+use crate::mutate::DEFAULT_TIMEOUT;
 use crate::menus::{self, MenuData, References};
-use crate::protocol::{InboundEvent, Media, OutboundEvent, WorkspaceScope};
+use crate::protocol::{InboundEvent, Media, OutboundEvent, SubagentTask, WorkspaceScope};
 use crate::session_ops::{self, OwnedJob, SessionOps};
 use crate::workspace::{self, Choice};
 use crate::{config, settings};
@@ -55,6 +57,12 @@ pub enum Cmd {
     Fork { chat_id: String, title: String, last: Option<String>, after: usize },
     /// Halaman riwayat sebelum kursor ini.
     Older { chat_id: String, before: String },
+    Jobs,
+    /// `action`: enable, disable, run, atau delete.
+    Job { id: String, action: &'static str },
+    /// Jawaban agent dari satu jalan.
+    JobResult { id: String, at: i64, trigger: bool },
+    StopTask { chat_id: String, task_id: String },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,6 +97,9 @@ pub enum UiEvent {
     Menus(MenuData),
     Models(Models),
     Projects { choices: Vec<Choice>, path: String, access: String },
+    Jobs(Result<Vec<Job>, String>),
+    JobResult { id: String, at: i64, result: Result<String, String> },
+    Tasks { chat_id: String, tasks: Vec<SubagentTask> },
     Error(String),
 }
 
@@ -222,6 +233,26 @@ impl Api {
     async fn models(&self, ui: &UnboundedSender<UiEvent>) {
         if let Ok(value) = self.json("/api/settings").await {
             let _ = ui.send(UiEvent::Models(models_from(&value)));
+        }
+    }
+
+    async fn jobs(&self, ui: &UnboundedSender<UiEvent>) {
+        let jobs = self.json("/api/webui/automations").await;
+        let _ = ui.send(UiEvent::Jobs(jobs.map(|v| jobs::parse(&v)).map_err(|err| format!("{err:#}"))));
+    }
+
+    /// Subagent hanya ada di topik nanobot, bukan percakapan aplikasi chat.
+    async fn tasks(&self, chat_id: &str, ui: &UnboundedSender<UiEvent>) {
+        let key = history::session_key(chat_id);
+        if !key.starts_with("websocket:") {
+            return;
+        }
+        let path = format!("/api/sessions/{}/subagents", history::encode_segment(&key));
+        // Topik tanpa subagent paling sering; gagal dimuat tidak perlu mengganggu percakapan.
+        if let Ok(value) = self.json(&path).await {
+            let rows = value.get("tasks").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let tasks = rows.iter().filter_map(|t| serde_json::from_value(t.clone()).ok()).collect();
+            let _ = ui.send(UiEvent::Tasks { chat_id: chat_id.to_string(), tasks });
         }
     }
 
@@ -403,7 +434,7 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
         thumbs: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
     };
     let _ = ui.send(UiEvent::Connected);
-    tokio::join!(api.sessions(ui), api.models(ui), api.projects(ui));
+    tokio::join!(api.sessions(ui), api.models(ui), api.projects(ui), api.jobs(ui));
     api.menus(ui);
 
     let mut pending: Option<Value> = None;
@@ -415,7 +446,7 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
             _ = tokio::time::sleep_until(stale.unwrap_or_else(tokio::time::Instant::now)), if stale.is_some() => {
                 stale = None;
                 api.refresh().await;
-                api.sessions(ui).await;
+                tokio::join!(api.sessions(ui), api.jobs(ui));
                 api.menus(ui);
             }
             event = inbound.recv() => {
@@ -501,14 +532,16 @@ async fn handle(
     match cmd {
         Cmd::Open(chat_id) => {
             link.send(OutboundEvent::Attach { chat_id: chat_id.clone() })?;
-            let _ = ui.send(match api.history(&chat_id, None).await {
+            let (page, ()) = tokio::join!(api.history(&chat_id, None), api.tasks(&chat_id, ui));
+            let _ = ui.send(match page {
                 Ok(page) => UiEvent::History { chat_id, page },
                 Err(err) => UiEvent::HistoryFailed { chat_id, message: format!("{err:#}") },
             });
         }
         Cmd::OpenAt { chat_id, message_id } => {
             link.send(OutboundEvent::Attach { chat_id: chat_id.clone() })?;
-            let _ = ui.send(match api.history_until(&chat_id, &message_id).await {
+            let (page, ()) = tokio::join!(api.history_until(&chat_id, &message_id), api.tasks(&chat_id, ui));
+            let _ = ui.send(match page {
                 Ok(page) => UiEvent::History { chat_id, page },
                 Err(err) => UiEvent::HistoryFailed { chat_id, message: format!("{err:#}") },
             });
@@ -624,6 +657,41 @@ async fn handle(
                 let _ = ui.send(UiEvent::Error(format!("Pesan lama gagal dimuat: {err:#}")));
             }
             let _ = ui.send(UiEvent::Older { chat_id, before, page: page.ok() });
+        }
+        Cmd::Jobs => api.jobs(ui).await,
+        Cmd::Job { id, action } => {
+            let payload = serde_json::json!({ "id": id });
+            match link.request(&format!("automation.{action}"), payload, DEFAULT_TIMEOUT).await {
+                // Balasan `run` dibuat sebelum jadwalnya benar-benar mulai.
+                Ok(_) if action == "run" => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    api.jobs(ui).await;
+                }
+                Ok(value) => {
+                    let _ = ui.send(UiEvent::Jobs(Ok(jobs::parse(&value))));
+                }
+                Err(err) => {
+                    // Sakelar di layar dikembalikan ke keadaan sebenarnya.
+                    api.jobs(ui).await;
+                    return Err(anyhow!("Gateway menolak perubahan jadwal: {err:#}"));
+                }
+            }
+        }
+        Cmd::JobResult { id, at, trigger } => {
+            let kind = if trigger { "local_trigger" } else { "cron" };
+            let path = format!("/api/webui/automations/result?id={}&run_at_ms={at}&kind={kind}", history::encode_segment(&id));
+            let result = api
+                .json(&path)
+                .await
+                .map(|v| v.get("response").and_then(Value::as_str).unwrap_or("").to_string())
+                .map_err(|err| format!("{err:#}"));
+            let _ = ui.send(UiEvent::JobResult { id, at, result });
+        }
+        Cmd::StopTask { chat_id, task_id } => {
+            let payload = serde_json::json!({ "session_key": history::session_key(&chat_id), "task_id": task_id });
+            let result = link.request("subagent.cancel", payload, DEFAULT_TIMEOUT).await;
+            api.tasks(&chat_id, ui).await;
+            result.map_err(|err| anyhow!("Subagent gagal dihentikan: {err:#}"))?;
         }
     }
     Ok(())

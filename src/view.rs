@@ -33,6 +33,9 @@ use crate::worker::{self, Cmd, Draft, Models, UiEvent};
 use crate::workspace::Choice;
 use crate::{FocusComposer, NewTopic, SearchTopics, ToggleSidebar};
 
+mod panels;
+use panels::{JobsPage, Tasks};
+
 enum Link {
     Connecting,
     Online,
@@ -56,6 +59,7 @@ enum Dialog {
     Rename { key: String, input: Entity<InputState> },
     /// `jobs` terisi kalau gateway menahan penghapusan karena jadwal.
     Delete { key: String, title: SharedString, jobs: Vec<OwnedJob> },
+    DeleteJob { id: String, name: SharedString },
 }
 
 pub struct Shell {
@@ -115,6 +119,8 @@ pub struct Shell {
     error: Option<String>,
     /// Kunci dan judul topik yang baru diarsipkan, untuk diurungkan.
     archived: Option<(String, SharedString)>,
+    jobs: JobsPage,
+    tasks: Tasks,
     dialog: Option<Dialog>,
     dialog_focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -142,6 +148,15 @@ impl Shell {
                     cx.notify();
                 });
                 if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            for count in 1u64.. {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                if this.update(cx, |this, cx| this.tick(count, cx)).is_err() {
                     break;
                 }
             }
@@ -199,6 +214,8 @@ impl Shell {
             search_ix: 0,
             error: None,
             archived: None,
+            jobs: JobsPage::default(),
+            tasks: Tasks::default(),
             dialog: None,
             dialog_focus: cx.focus_handle(),
             _dialog_sub: None,
@@ -357,6 +374,14 @@ impl Shell {
                     cx.reveal_path(&path);
                 }
             }
+            UiEvent::Jobs(result) => self.on_jobs(result),
+            UiEvent::JobResult { id, at, result } => self.on_job_result(id, at, result, cx),
+            UiEvent::Tasks { chat_id, tasks } => {
+                if self.current.as_ref() == Some(&chat_id) {
+                    self.tasks.set(tasks);
+                    self.refresh_task_text(cx);
+                }
+            }
             UiEvent::Error(message) => {
                 self.error = Some(message);
                 self.archived = None;
@@ -374,6 +399,7 @@ impl Shell {
             | InboundEvent::FileEdit { chat_id, .. }
             | InboundEvent::MessageAccepted { chat_id, .. }
             | InboundEvent::SessionUpdated { chat_id, .. }
+            | InboundEvent::SubagentTask { chat_id, .. }
             | InboundEvent::TurnEnd { chat_id, .. } => Some(chat_id.as_str()),
             _ => None,
         };
@@ -383,6 +409,13 @@ impl Shell {
         }
         match &event {
             InboundEvent::MessageAccepted { .. } => self.working = true,
+            InboundEvent::SubagentTask { task, .. } => {
+                let shown = self.tasks.selected.as_ref() == Some(&task.task_id);
+                self.tasks.put(task.clone());
+                if shown {
+                    self.refresh_task_text(cx);
+                }
+            }
             InboundEvent::TurnEnd { .. } => {
                 self.working = false;
                 if std::mem::take(&mut self.joined_midway) {
@@ -479,7 +512,9 @@ impl Shell {
 
     fn open(&mut self, chat_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.close_search(window, cx);
+        self.jobs.open = false;
         if self.current.as_deref() != Some(chat_id.as_str()) {
+            self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
             self.current = Some(chat_id.clone());
             self.effort = None;
             self.marked = None;
@@ -504,7 +539,9 @@ impl Shell {
         if self.current.as_deref() != Some(chat_id.as_str()) {
             self.effort = None;
             self.working = false;
+            self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
         }
+        self.jobs.open = false;
         self.current = Some(chat_id.clone());
         self.marked = None;
         self.drop_thumbs(cx);
@@ -528,6 +565,8 @@ impl Shell {
 
     fn new_topic(&mut self, _: &NewTopic, window: &mut Window, cx: &mut Context<Self>) {
         self.close_search(window, cx);
+        self.jobs.open = false;
+        self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
         self.current = None;
         self.effort = None;
         self.marked = None;
@@ -880,6 +919,7 @@ impl Shell {
                 let cmd = Cmd::Delete { key: key.clone(), jobs: jobs.iter().map(|j| j.id.clone()).collect() };
                 self.cmd(cmd);
             }
+            Some(Dialog::DeleteJob { id, .. }) => self.cmd(Cmd::Job { id: id.clone(), action: "delete" }),
             None => return,
         }
         self.close_dialog(window, cx);
@@ -973,7 +1013,8 @@ impl Shell {
                 .into_any_element(),
             SideRow::Topic(i) => {
                 let session = &self.sessions[*i];
-                let active = self.current.as_deref() == Some(session.chat_id.as_str());
+                let active = !self.jobs.open && self.current.as_deref() == Some(session.chat_id.as_str());
+                let scheduled = self.jobs.jobs.iter().any(|j| j.enabled && j.session_key() == Some(session.key.as_str()));
                 let chat = session.chat_id.clone();
                 let key = session.key.clone();
                 let pinned = self.pinned.contains(&key);
@@ -1003,6 +1044,16 @@ impl Shell {
                                     .child(one_line(&session.title)),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| this.open(chat.clone(), window, cx)))
+                            .when(scheduled, |d| {
+                                d.child(
+                                    div()
+                                        .id("scheduled")
+                                        .flex_none()
+                                        .pl_2()
+                                        .child(Icon::from(IconName::Clock).size_3p5().text_color(theme.muted_foreground))
+                                        .tooltip(|window, cx| Tooltip::new("Punya jadwal aktif").build(window, cx)),
+                                )
+                            })
                             .children(session.channel.clone().map(|name| {
                                 div().flex_none().pl_2().text_xs().text_color(theme.muted_foreground).child(name)
                             }))
@@ -1066,6 +1117,11 @@ impl Shell {
                     .child(
                         action("find", IconName::Search, "Cari", "Ctrl K")
                             .on_click(cx.listener(|this, _, window, cx| this.open_search(&SearchTopics, window, cx))),
+                    )
+                    .child(
+                        action("jobs", IconName::CalendarClock, "Automations", "")
+                            .when(self.jobs.open, |d| d.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_jobs(cx))),
                     ),
             )
             .child(
@@ -1952,6 +2008,12 @@ impl Shell {
             Dialog::Rename { input, .. } => div()
                 .child(head("Ganti nama topik".into()))
                 .child(div().mt_3().child(Input::new(input).aria_label("Nama topik"))),
+            Dialog::DeleteJob { name, .. } => div().child(head("Hapus jadwal ini?".into())).child(
+                div()
+                    .mt_2()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("\"{name}\" tidak akan dijalankan lagi dan tidak bisa dikembalikan. Kalau hanya ingin berhenti sementara, matikan sakelarnya.")),
+            ),
             Dialog::Delete { title, jobs, .. } => div()
                 .child(head(if jobs.is_empty() { "Hapus topik ini?".into() } else { format!("Hapus juga {} jadwalnya?", jobs.len()) }))
                 .child(
@@ -1966,6 +2028,7 @@ impl Shell {
                 })),
         };
         let confirm = match dialog {
+            Dialog::DeleteJob { .. } => Button::new("dialog-ok").danger().label("Hapus jadwal"),
             Dialog::Rename { input, .. } => Button::new("dialog-ok")
                 .primary()
                 .label("Simpan")
@@ -2085,14 +2148,15 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
-        let title = match self.session() {
+        let floating = window.viewport_size().width < px(1080.);
+        let title = match self.session().filter(|_| !self.jobs.open) {
             Some(session) => one_line(&session.title),
             None => SharedString::default(),
         };
         // Terkirim, tetapi belum ada langkah atau teks yang masuk.
-        let waiting = self.working && matches!(self.transcript.blocks.last(), Some(Block::User { .. }));
+        let waiting = !self.jobs.open && self.working && matches!(self.transcript.blocks.last(), Some(Block::User { .. }));
         div()
             .size_full()
             .relative()
@@ -2138,7 +2202,7 @@ impl Render for Shell {
                                         })),
                                 )
                                 .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(title))
-                                .children(self.session().cloned().map(|session| {
+                                .children(self.session().filter(|_| !self.jobs.open).cloned().map(|session| {
                                     let (shell, pinned) = (cx.entity().downgrade(), self.pinned.contains(&session.key));
                                     Button::new("topic-menu")
                                         .ghost()
@@ -2147,21 +2211,36 @@ impl Render for Shell {
                                         .tooltip("Kelola topik")
                                         .accessibility_label("Kelola topik")
                                         .dropdown_menu(move |menu, _, _| Self::topic_menu(menu, shell.clone(), &session, pinned))
-                                })),
+                                }))
+                                .child(div().flex_1())
+                                .when(!self.jobs.open, |d| d.children(self.render_task_button(cx))),
                         ),
                     )
-                    .child(self.render_body(cx))
-                    .when(waiting, |d| {
-                        d.child(
-                            div().w_full().flex().justify_center().pb_2().child(
-                                div().w_full().max_w(look::COLUMN).px_6().flex().items_center().gap_2()
-                                    .text_color(theme.muted_foreground)
-                                    .child(Spinner::new().small().color(theme.primary))
-                                    .child("Memikirkan jawaban"),
-                            ),
-                        )
-                    })
-                    .child(self.render_composer(cx)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .flex()
+                            .child(
+                                div().flex_1().min_w_0().h_full().flex().flex_col()
+                                    .child(if self.jobs.open { self.render_jobs(cx) } else { self.render_body(cx) })
+                                    .when(waiting, |d| {
+                                        d.child(
+                                            div().w_full().flex().justify_center().pb_2().child(
+                                                div().w_full().max_w(look::COLUMN).px_6().flex().items_center().gap_2()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(Spinner::new().small().color(theme.primary))
+                                                    .child("Memikirkan jawaban"),
+                                            ),
+                                        )
+                                    })
+                                    .when(!self.jobs.open, |d| d.child(self.render_composer(cx))),
+                            )
+                            .when(self.tasks.open && !self.jobs.open && !self.tasks.list.is_empty(), |d| {
+                                d.child(self.render_tasks(floating, cx))
+                            }),
+                    ),
             )
             .children(self.search.clone().map(|input| self.render_search(&input, cx)))
             .when(self.dialog.is_some(), |d| d.children(self.render_dialog(cx)))

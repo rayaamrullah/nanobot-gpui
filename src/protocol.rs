@@ -369,6 +369,14 @@ pub struct Usage {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)] // `phase`/`iteration`/`partial` are carried for the detail view
 pub struct SubagentTask {
+    /// Counts up with every change; an older frame must not win.
+    #[serde(default)]
+    pub revision: i64,
+    /// Seconds since the epoch.
+    #[serde(default)]
+    pub created_at: f64,
+    #[serde(default)]
+    pub tool_events: Vec<serde_json::Value>,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
