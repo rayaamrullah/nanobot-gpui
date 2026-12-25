@@ -28,6 +28,8 @@ pub struct Draft {
     pub text: String,
     pub refs: References,
     pub files: Vec<Attachment>,
+    /// Potongan jawaban yang dibahas pesan ini; hanya dibaca model.
+    pub quote: Option<String>,
     /// Pilihan model yang diubah di topik ini, bentuknya persis di kabel.
     pub options: Option<Value>,
 }
@@ -64,6 +66,10 @@ pub enum Cmd {
     Jobs,
     /// `action`: enable, disable, run, atau delete.
     Job { id: String, action: &'static str },
+    /// `values`: hanya yang diubah, bentuknya persis di kabel.
+    EditJob { id: String, values: Value },
+    /// Percakapan lengkap satu subagent.
+    TaskThread { chat_id: String, task_id: String },
     /// Jawaban agent dari satu jalan.
     JobResult { id: String, at: i64, trigger: bool },
     StopTask { chat_id: String, task_id: String },
@@ -94,7 +100,9 @@ pub enum UiEvent {
     HistoryFailed { chat_id: String, message: String },
     Inbound(InboundEvent),
     /// Pesan tidak jadi terkirim; isinya dikembalikan ke kotak.
-    SendFailed { draft: Draft, message: String },
+    SendFailed { chat_id: Option<String>, draft: Draft, message: String },
+    JobSaved { id: String, result: Result<(), String> },
+    TaskThread { task_id: String, result: Result<Page, String> },
     /// Suntingan ditolak; percakapan tidak berubah.
     EditFailed { chat_id: String, source: String, text: String, message: String },
     Found { query: String, result: Result<Vec<Found>, String> },
@@ -506,6 +514,9 @@ async fn prepare(api: &Api, draft: &Draft) -> Result<Value> {
     if let Some(options) = &draft.options {
         frame["model_options"] = options.clone();
     }
+    if let Some(quote) = &draft.quote {
+        frame["quoted_context"] = quote.as_str().into();
+    }
     if !draft.files.is_empty() {
         frame["media"] = Value::Array(api.upload(&draft.files).await?);
     }
@@ -606,7 +617,7 @@ async fn handle(
                 Err(err) => Err(err),
             };
             if let Err(err) = sent {
-                let _ = ui.send(UiEvent::SendFailed { draft, message: format!("{err:#}") });
+                let _ = ui.send(UiEvent::SendFailed { chat_id: Some(chat_id), draft, message: format!("{err:#}") });
             }
         }
         Cmd::SendNew { draft, scope } => {
@@ -615,7 +626,7 @@ async fn handle(
                 Err(err) => Err(err),
             };
             if let Err(err) = sent {
-                let _ = ui.send(UiEvent::SendFailed { draft, message: format!("{err:#}") });
+                let _ = ui.send(UiEvent::SendFailed { chat_id: None, draft, message: format!("{err:#}") });
             }
         }
         Cmd::Stop(chat_id) => {
@@ -694,6 +705,23 @@ async fn handle(
                 }
             }
         }
+        Cmd::EditJob { id, values } => {
+            let payload = serde_json::json!({ "id": id, "values": values });
+            let result = match link.request("automation.update", payload, DEFAULT_TIMEOUT).await {
+                Ok(value) => {
+                    let _ = ui.send(UiEvent::Jobs(Ok(jobs::parse(&value))));
+                    Ok(())
+                }
+                Err(err) => Err(format!("{:#}", refused(&format!("{err:#}")))),
+            };
+            let _ = ui.send(UiEvent::JobSaved { id, result });
+        }
+        Cmd::TaskThread { chat_id, task_id } => {
+            let key = history::encode_segment(&history::session_key(&chat_id));
+            let path = format!("/api/sessions/{key}/subagents/{}/webui-thread", history::encode_segment(&task_id));
+            let result = api.json(&path).await.map(|v| page_from(&v)).map_err(|err| format!("{err:#}"));
+            let _ = ui.send(UiEvent::TaskThread { task_id, result });
+        }
         Cmd::JobResult { id, at, trigger } => {
             let kind = if trigger { "local_trigger" } else { "cron" };
             let path = format!("/api/webui/automations/result?id={}&run_at_ms={at}&kind={kind}", history::encode_segment(&id));
@@ -739,6 +767,10 @@ fn refused(err: &str) -> anyhow::Error {
         anyhow!("Jadwal ini sudah tidak ada. Daftarnya sudah diperbarui.")
     } else if err.contains("automation is disabled") {
         anyhow!("Jadwal ini sedang dijeda. Aktifkan dulu untuk menjalankannya.")
+    } else if err.contains("cron schedule") {
+        anyhow!("Pola waktunya tidak dikenali gateway. Periksa lagi lima bagiannya.")
+    } else if err.contains("in the future") {
+        anyhow!("Waktunya sudah lewat.")
     } else if err.contains("no linked chat") {
         anyhow!("Jadwal ini tidak punya topik tujuan, jadi tidak bisa dijalankan dari sini.")
     } else {

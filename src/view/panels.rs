@@ -90,6 +90,7 @@ impl Shell {
 
     pub(super) fn open_jobs(&mut self, cx: &mut Context<Self>) {
         self.jobs.open = true;
+        self.thread = None;
         self.shelf_open = false;
         self.error = None;
         self.cmd(Cmd::Jobs);
@@ -110,6 +111,9 @@ impl Shell {
             // Supaya jadwal yang gagal ketahuan juga saat halamannya tertutup.
             self.cmd(Cmd::Jobs);
         } else if self.tasks.active() > 0 {
+            if count % 3 == 0 {
+                self.refresh_thread();
+            }
             cx.notify();
         }
     }
@@ -285,7 +289,7 @@ impl Shell {
             _ => None,
         };
         let message = job.payload.message.as_deref().map(str::trim).filter(|m| !m.is_empty());
-        let (run_id, delete_id, name) = (job.id.clone(), job.id.clone(), job.name.clone());
+        let (run_id, edit_id, delete_id, name) = (job.id.clone(), job.id.clone(), job.id.clone(), job.name.clone());
         div()
             .pl_6()
             .pb_4()
@@ -344,6 +348,9 @@ impl Shell {
                                 .label("Buka topiknya")
                                 .on_click(cx.listener(move |this, _, window, cx| this.open(chat.clone(), window, cx)))
                         }))
+                        .child(Button::new("job-edit").ghost().small().label("Edit").on_click(cx.listener(
+                            move |this, _, window, cx| this.ask_edit_job(&edit_id, window, cx),
+                        )))
                         .child(Button::new("job-delete").ghost().small().label("Hapus").on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.dialog = Some(Dialog::DeleteJob { id: delete_id.clone(), name: one_line(&name) });
@@ -504,6 +511,10 @@ impl Shell {
         let failed = task.state == "error";
         let (id, cancel, hover) = (task.task_id.clone(), task.task_id.clone(), theme.muted.opacity(0.6));
         let label = |text: &'static str| div().pt_2p5().pb_0p5().text_xs().text_color(theme.muted_foreground).child(text);
+        let (thread_id, thread_title) = (
+            task.task_id.clone(),
+            one_line(if task.label.is_empty() { &task.task_description } else { &task.label }),
+        );
         let step = task.tool_events.last().and_then(|e| e.get("name")).and_then(|n| n.as_str());
         div()
             .rounded(theme.radius)
@@ -566,6 +577,13 @@ impl Shell {
                                 .child(task.task_description.clone()),
                         )
                         .children(self.tasks.result.as_ref().map(|state| div().child(label("Hasil")).child(TextView::new(state).markdown_extensions(crate::diagram::extensions()))))
+                        .child(
+                            div().pt_3().flex().child(
+                                Button::new("task-thread").small().label("Buka percakapan lengkap").on_click(cx.listener(
+                                    move |this, _, _, cx| this.open_thread(thread_id.clone(), thread_title.clone(), cx),
+                                )),
+                            ),
+                        )
                         .when(active, |d| {
                             d.child(
                                 div().pt_3().flex().child(

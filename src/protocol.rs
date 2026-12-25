@@ -158,6 +158,19 @@ pub enum InboundEvent {
         #[serde(default)]
         text: String,
     },
+    /// Penalaran model; di riwayat hanya `reasoning_end` dengan teks utuh.
+    ReasoningDelta {
+        #[serde(default)]
+        chat_id: String,
+        #[serde(default)]
+        text: String,
+    },
+    ReasoningEnd {
+        #[serde(default)]
+        chat_id: String,
+        #[serde(default)]
+        text: Option<String>,
+    },
     StreamEnd {
         #[serde(default)]
         chat_id: String,
@@ -246,7 +259,7 @@ pub enum InboundEvent {
         #[serde(default)]
         workspace_scope: Option<WorkspaceScope>,
     },
-    /// Any event this client does not model yet (`reasoning_delta`,
+    /// Any event this client does not model yet (`model_request`,
     /// `runtime_model_updated`, `pairing_changed`, ...).
     #[serde(other)]
     Unknown,
@@ -499,7 +512,7 @@ mod tests {
     #[test]
     fn inbound_tolerates_unknown_and_partial() {
         assert!(matches!(
-            parse_inbound(r#"{"event":"reasoning_delta","text":"x"}"#).unwrap(),
+            parse_inbound(r#"{"event":"model_request","text":"x"}"#).unwrap(),
             InboundEvent::Unknown
         ));
         assert!(matches!(

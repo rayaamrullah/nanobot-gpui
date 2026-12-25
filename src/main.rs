@@ -16,6 +16,7 @@ mod look;
 #[allow(dead_code)]
 mod menus;
 mod mutate;
+mod prefs;
 #[allow(dead_code)]
 mod protocol;
 #[allow(dead_code)]
@@ -30,7 +31,7 @@ mod workspace;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
-actions!(nanobot, [NewTopic, SearchTopics, ToggleSidebar, FocusComposer, Quit]);
+actions!(nanobot, [NewTopic, SearchTopics, ToggleSidebar, FocusComposer, PrevQuestion, NextQuestion, Quit]);
 
 fn main() {
     gpui_kit::application()
@@ -39,12 +40,15 @@ fn main() {
             gpui_kit::init(cx);
             // Nama dan setelan notifikasinya di Windows.
             cx.set_app_identity("nanobot.gpui", "nanobot");
+            cx.set_global(prefs::load());
             look::apply(None, cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-n", NewTopic, None),
                 KeyBinding::new("ctrl-k", SearchTopics, None),
                 KeyBinding::new("ctrl-b", ToggleSidebar, None),
                 KeyBinding::new("ctrl-l", FocusComposer, None),
+                KeyBinding::new("alt-up", PrevQuestion, None),
+                KeyBinding::new("alt-down", NextQuestion, None),
                 KeyBinding::new("ctrl-q", Quit, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());

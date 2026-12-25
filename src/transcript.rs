@@ -21,6 +21,9 @@ pub enum StepState {
     Failed,
 }
 
+/// Nama tool semu untuk penalaran model.
+const THOUGHT: &str = "\u{1}penalaran";
+
 #[derive(Debug, Clone)]
 pub struct Step {
     pub call_id: String,
@@ -39,6 +42,10 @@ impl Step {
     pub fn is_narration(&self) -> bool {
         self.tool.is_empty()
     }
+
+    pub fn is_thought(&self) -> bool {
+        self.tool == THOUGHT
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,7 +58,7 @@ pub struct Steps {
 
 impl Steps {
     pub fn tool_count(&self) -> usize {
-        self.items.iter().filter(|s| !s.is_narration()).count()
+        self.items.iter().filter(|s| !s.is_narration() && !s.is_thought()).count()
     }
 
     pub fn failed_count(&self) -> usize {
@@ -238,6 +245,8 @@ impl Transcript {
                 self.blocks.push(Block::Answer { text: text.clone(), streaming: true });
                 Change::From(self.blocks.len() - 1)
             }
+            InboundEvent::ReasoningDelta { text, .. } if !text.is_empty() => Change::From(self.think(text, false)),
+            InboundEvent::ReasoningEnd { text, .. } => self.end_thought(text.as_deref()),
             InboundEvent::StreamEnd { text, .. } => self.finish_answer(text.as_deref()),
             InboundEvent::Message { text, kind, media_urls, .. } if !media_urls.is_empty() => {
                 let first = match kind.as_deref().unwrap_or("") {
@@ -260,6 +269,7 @@ impl Transcript {
                 }
                 match kind.as_deref().unwrap_or("") {
                     "" if !text.trim().is_empty() => self.finish_answer(Some(text)),
+                    "reasoning" => self.end_thought(Some(text)),
                     _ => Change::None,
                 }
             }
@@ -365,6 +375,46 @@ impl Transcript {
             }
         }
         index
+    }
+
+    /// Penalaran yang masih ditulis, atau langkah baru untuknya.
+    fn think(&mut self, text: &str, whole: bool) -> usize {
+        let open = match self.blocks.last() {
+            Some(Block::Steps(steps)) if self.blocks.len() > self.turn_start => {
+                steps.items.last().is_some_and(|s| s.is_thought() && s.state == StepState::Running)
+            }
+            _ => false,
+        };
+        let index = if open { self.blocks.len() - 1 } else { self.step("", THOUGHT).0 };
+        if let Block::Steps(Steps { items, .. }) = &mut self.blocks[index] {
+            if let Some(step) = items.last_mut() {
+                if whole {
+                    step.text = text.trim().to_string();
+                } else {
+                    step.text.push_str(text);
+                }
+            }
+        }
+        index
+    }
+
+    fn end_thought(&mut self, text: Option<&str>) -> Change {
+        let running = match self.blocks.last() {
+            Some(Block::Steps(steps)) => steps.items.last().is_some_and(|s| s.is_thought() && s.state == StepState::Running),
+            _ => false,
+        };
+        let given = text.filter(|t| !t.trim().is_empty());
+        let index = match given {
+            Some(text) => self.think(text, true),
+            None if running => self.blocks.len() - 1,
+            None => return Change::None,
+        };
+        if let Block::Steps(steps) = &mut self.blocks[index] {
+            if let Some(step) = steps.items.last_mut() {
+                step.state = StepState::Done;
+            }
+        }
+        Change::From(index)
     }
 
     /// Langkah dengan `call_id` ini di giliran sekarang, dibuat kalau belum ada.
@@ -492,6 +542,36 @@ mod tests {
     fn end(t: &str) -> InboundEvent {
         ev(json!({"event":"stream_end","text":t}))
     }
+    #[test]
+    fn thoughts_stream_into_one_step_and_match_history() {
+        let mut live = Transcript::default();
+        live.push_user("a", vec![], None);
+        live.apply(&ev(json!({"event":"reasoning_delta","text":"satu "})));
+        live.apply(&ev(json!({"event":"reasoning_delta","text":"dua"})));
+        live.apply(&ev(json!({"event":"reasoning_end"})));
+        live.apply(&end("jawab"));
+        live.apply(&ev(json!({"event":"turn_end"})));
+        let stored = Transcript::from_events(
+            &[user("a"), ev(json!({"event":"reasoning_end","text":"satu dua"})), end("jawab"), ev(json!({"event":"turn_end"}))],
+            false,
+        );
+        for t in [&live, &stored] {
+            assert_eq!(t.blocks.len(), 3);
+            let Block::Steps(steps) = &t.blocks[1] else { panic!() };
+            assert_eq!((steps.items.len(), steps.tool_count()), (1, 0));
+            assert_eq!((steps.items[0].text.as_str(), steps.items[0].state), ("satu dua", StepState::Done));
+            assert!(matches!(&t.blocks[2], Block::Answer { text, .. } if text == "jawab"));
+        }
+    }
+
+    #[test]
+    fn an_empty_thought_leaves_no_trace() {
+        let mut t = Transcript::default();
+        t.push_user("a", vec![], None);
+        t.apply(&ev(json!({"event":"reasoning_end"})));
+        assert_eq!(t.blocks.len(), 1);
+    }
+
     fn tool(id: &str, phase: &str) -> InboundEvent {
         ev(json!({"event":"message","kind":"tool_hint","text":"","tool_events":[
             {"phase":phase,"call_id":id,"name":"exec","arguments":{"command":"dir"}}]}))

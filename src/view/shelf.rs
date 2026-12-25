@@ -19,6 +19,7 @@ impl Shell {
 
     pub(super) fn open_shelf(&mut self, cx: &mut Context<Self>) {
         self.jobs.open = false;
+        self.thread = None;
         self.shelf_open = true;
         self.error = None;
         self.cmd(Cmd::Sessions);
@@ -141,7 +142,7 @@ impl Shell {
         }
     }
 
-    fn fill_composer(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn fill_composer(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |s, cx| {
             s.set_value("", window, cx);
             // `insert` menaruh kursor di akhir teks, `set_value` di awal.

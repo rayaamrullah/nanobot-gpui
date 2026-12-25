@@ -4,17 +4,28 @@
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
+use crate::prefs::{self, Look};
+
 pub const SIDEBAR: Pixels = px(256.);
 pub const COLUMN: Pixels = px(744.);
-pub const TEXT: Pixels = px(15.);
+
+/// Ukuran huruf percakapan, sesuai setelan.
+pub fn text(cx: &App) -> Pixels {
+    px(prefs::get(cx).text)
+}
 
 pub fn apply(window: Option<&Window>, cx: &mut App) {
     let appearance = window.map(|w| w.appearance()).unwrap_or_else(|| cx.window_appearance());
-    // `NANOBOT_GUI_THEME=light|dark` memaksa satu tema, selain itu ikut Windows.
+    // `NANOBOT_GUI_THEME=light|dark` memaksa satu tema, selain itu
+    // menurut setelan, yang bawaannya ikut Windows.
     let mode: ThemeMode = match std::env::var("NANOBOT_GUI_THEME").as_deref() {
         Ok("light") => ThemeMode::Light,
         Ok("dark") => ThemeMode::Dark,
-        _ => appearance.into(),
+        _ => match prefs::get(cx).theme {
+            Look::Light => ThemeMode::Light,
+            Look::Dark => ThemeMode::Dark,
+            Look::System => appearance.into(),
+        },
     };
     let fonts = cx.text_system().all_font_names();
     let ui = ["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"]

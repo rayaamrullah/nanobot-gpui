@@ -86,6 +86,82 @@ pub struct Origin {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Every,
+    Cron,
+    At,
+}
+
+impl Kind {
+    pub const ALL: [(Kind, &str); 3] = [(Kind::Every, "Tiap sekian menit"), (Kind::Cron, "Hari dan jam"), (Kind::At, "Sekali")];
+
+    pub fn of(schedule: &Schedule) -> Self {
+        match schedule.kind.as_str() {
+            "every" => Kind::Every,
+            "at" => Kind::At,
+            _ => Kind::Cron,
+        }
+    }
+
+    /// Isi kotak waktu untuk jadwal ini; kosong kalau jenisnya lain.
+    pub fn text(self, schedule: &Schedule) -> String {
+        if self != Kind::of(schedule) {
+            return String::new();
+        }
+        match self {
+            Kind::Every => {
+                let ms = schedule.every_ms.unwrap_or(0);
+                if ms % 60_000 == 0 { (ms / 60_000).to_string() } else { format!("{}", ms as f64 / 60_000.) }
+            }
+            Kind::Cron => schedule.expr.clone().unwrap_or_default(),
+            Kind::At => schedule
+                .at_ms
+                .and_then(|ms| Local.timestamp_millis_opt(ms).single())
+                .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Isian waktu jadi jadwal untuk gateway, dan kalimat yang menjelaskannya.
+pub fn schedule_from(kind: Kind, text: &str, tz: Option<&str>, now: DateTime<Local>) -> Result<(Value, String), &'static str> {
+    let text = text.trim();
+    match kind {
+        Kind::Every => {
+            let minutes: f64 = text.replace(',', ".").parse().map_err(|_| "Tulis jumlah menitnya, misalnya 30.")?;
+            let ms = (minutes * 60_000.).round();
+            if !(1000. ..=3.2e13).contains(&ms) {
+                return Err("Jumlah menitnya harus lebih dari nol.");
+            }
+            Ok((serde_json::json!({ "kind": "every", "every_ms": ms as i64 }), format!("Setiap {}", span(ms as i64))))
+        }
+        Kind::Cron => {
+            let expr = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !matches!(expr.split(' ').count(), 5 | 6) {
+                return Err("Butuh lima bagian: menit jam tanggal bulan hari. Contoh: 0 8 * * 1-5");
+            }
+            let sentence = cron(&expr).unwrap_or_else(|| "Pola khusus, akan diperiksa gateway saat disimpan".into());
+            let mut value = serde_json::json!({ "kind": "cron", "expr": expr });
+            if let Some(tz) = tz.filter(|tz| !tz.is_empty()) {
+                value["tz"] = tz.into();
+            }
+            Ok((value, sentence))
+        }
+        Kind::At => {
+            let at = chrono::NaiveDateTime::parse_from_str(&text.replace('.', ":"), "%Y-%m-%d %H:%M")
+                .ok()
+                .and_then(|at| Local.from_local_datetime(&at).earliest())
+                .ok_or("Tulis tanggal dan jamnya seperti 2026-12-31 08:00.")?;
+            if at <= now {
+                return Err("Waktunya sudah lewat.");
+            }
+            let ms = at.timestamp_millis();
+            Ok((serde_json::json!({ "kind": "at", "at_ms": ms }), format!("Sekali, {}", moment(ms, now))))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Failed,
     Active,
@@ -295,6 +371,21 @@ mod tests {
         assert_eq!(moment(ms(27, 12, 2026), now), "Minggu 08.05");
         assert_eq!(moment(ms(20, 12, 2026), now), "20 Des 08.05");
         assert_eq!(moment(ms(6, 1, 2027), now), "6 Jan 2027 08.05");
+    }
+
+    #[test]
+    fn typed_schedules_match_the_wire() {
+        let now = Local.with_ymd_and_hms(2026, 12, 25, 17, 0, 0).unwrap();
+        let ok = |k, t: &str| schedule_from(k, t, Some("Asia/Riyadh"), now).unwrap();
+        assert_eq!(ok(Kind::Every, "90"), (serde_json::json!({"kind":"every","every_ms":5_400_000}), "Setiap 90 menit".into()));
+        assert_eq!(ok(Kind::Cron, " 0  8 * * 1-5 ").0, serde_json::json!({"kind":"cron","expr":"0 8 * * 1-5","tz":"Asia/Riyadh"}));
+        assert_eq!(ok(Kind::At, "2026-12-26 08.00").1, "Sekali, besok 08.00");
+        for (kind, text) in [(Kind::Every, "0"), (Kind::Every, "x"), (Kind::Cron, "0 8 *"), (Kind::At, "2026-12-25 08:00"), (Kind::At, "besok")] {
+            assert!(schedule_from(kind, text, None, now).is_err(), "{text}");
+        }
+        for schedule in [Schedule { kind: "every".into(), every_ms: Some(90_000), ..Default::default() }] {
+            assert_eq!(Kind::Every.text(&schedule), "1.5");
+        }
     }
 
     #[test]
