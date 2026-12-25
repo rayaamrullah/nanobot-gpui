@@ -70,6 +70,8 @@ pub struct Shell {
     search: Option<Entity<InputState>>,
     search_ix: usize,
     error: Option<String>,
+    /// Kunci dan judul topik yang baru diarsipkan, untuk diurungkan.
+    archived: Option<(String, SharedString)>,
     _subs: Vec<Subscription>,
     _search_sub: Option<Subscription>,
 }
@@ -138,6 +140,7 @@ impl Shell {
             search: None,
             search_ix: 0,
             error: None,
+            archived: None,
             _subs: subs,
             _search_sub: None,
         }
@@ -156,6 +159,9 @@ impl Shell {
             UiEvent::Connected => {
                 self.link = Link::Online;
                 self.joined_midway = false;
+                if self.error.as_deref() == Some(OFFLINE) {
+                    self.error = None;
+                }
                 self.opening = false;
                 if let Some(chat) = self.current.clone() {
                     self.cmd(Cmd::Open(chat));
@@ -206,6 +212,7 @@ impl Shell {
             }
             UiEvent::Error(message) => {
                 self.error = Some(message);
+                self.archived = None;
                 self.opening = false;
             }
         }
@@ -363,17 +370,18 @@ impl Shell {
             return;
         }
         if !matches!(self.link, Link::Online) {
-            self.error = Some("Belum tersambung ke gateway. Pesanmu tetap ada di kotak ini.".into());
+            self.error = Some(OFFLINE.into());
             cx.notify();
             return;
         }
         self.error = None;
+        let refs = menus::references(&text, self.menu_data.items(MenuKind::Mention));
         match self.current.clone() {
-            Some(chat_id) => self.cmd(Cmd::Send { chat_id, text: text.clone() }),
+            Some(chat_id) => self.cmd(Cmd::Send { chat_id, text: text.clone(), refs }),
             None => {
                 self.opening = true;
                 let scope = self.draft_changed.then(|| self.draft_scope.clone());
-                self.cmd(Cmd::SendNew { text: text.clone(), scope });
+                self.cmd(Cmd::SendNew { text: text.clone(), refs, scope });
             }
         }
         self.working = true;
@@ -392,7 +400,9 @@ impl Shell {
         let next = format!("{}{} ", &text[..start], item.insert.trim_end());
         self.menu.clear();
         self.composer.update(cx, |s, cx| {
-            s.set_value(next, window, cx);
+            // `set_value` menaruh kursor di awal; `insert` di akhir sisipan.
+            s.set_value("", window, cx);
+            s.insert(next, window, cx);
             s.focus(window, cx);
         });
         cx.notify();
@@ -463,6 +473,17 @@ impl Shell {
 
     // --------------------------------------------------------- sidebar
 
+    fn archive(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.iter().find(|s| s.key == key) else { return };
+        let title = one_line(&session.title);
+        if self.current.as_deref() == Some(session.chat_id.as_str()) {
+            self.new_topic(&NewTopic, window, cx);
+        }
+        self.archived = Some((key.clone(), title));
+        self.cmd(Cmd::Archive(key, true));
+        cx.notify();
+    }
+
     fn rebuild_rows(&mut self) {
         let today = chrono::Local::now().date_naive();
         let mut rows = Vec::new();
@@ -521,9 +542,16 @@ impl Shell {
                             .items_center()
                             .rounded(theme.radius)
                             .cursor_pointer()
-                            .when(active, |d| d.bg(on).text_color(on_text).font_weight(FontWeight::MEDIUM))
+                            .when(active, |d| d.bg(on).text_color(on_text))
                             .when(!active, |d| d.hover(move |d| d.bg(hover)))
-                            .child(div().flex_1().min_w_0().truncate().child(one_line(&session.title)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                                    .child(one_line(&session.title)),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| this.open(chat.clone(), window, cx)))
                             .context_menu(move |menu, _, _| {
                                 let (a, b) = (shell.clone(), shell.clone());
@@ -531,8 +559,8 @@ impl Shell {
                                 menu.item(PopupMenuItem::new(if pinned { "Lepas sematan" } else { "Sematkan" }).on_click(move |_, _, cx| {
                                     let _ = a.update(cx, |this, _| this.cmd(Cmd::Pin(ka.clone(), !pinned)));
                                 }))
-                                .item(PopupMenuItem::new("Arsipkan").on_click(move |_, _, cx| {
-                                    let _ = b.update(cx, |this, _| this.cmd(Cmd::Archive(kb.clone(), true)));
+                                .item(PopupMenuItem::new("Arsipkan").on_click(move |_, window, cx| {
+                                    let _ = b.update(cx, |this, cx| this.archive(kb.clone(), window, cx));
                                 }))
                             }),
                     )
@@ -916,7 +944,7 @@ impl Shell {
         let scope = self.scope();
         let shell = cx.entity().downgrade();
         let empty = self.composer.read(cx).value().trim().is_empty();
-        let full = scope.access_mode != "restricted";
+        let full = !matches!(scope.access_mode.as_str(), "restricted" | "");
 
         let project = {
             let (shell, choices, path) = (shell.clone(), self.projects.clone(), scope.project_path.clone());
@@ -954,8 +982,12 @@ impl Shell {
                 .text_color(theme.muted_foreground)
                 .small()
                 .icon(Icon::from(if full { IconName::LockOpen } else { IconName::Lock }))
-                .label(if full { "Akses penuh" } else { "Terbatas" })
-                .disabled(self.working)
+                .label(match scope.access_mode.as_str() {
+                    "" => "Akses",
+                    "restricted" => "Terbatas",
+                    _ => "Akses penuh",
+                })
+                .disabled(self.working || scope.access_mode.is_empty())
                 .tooltip("Berkas mana yang boleh disentuh agent")
                 .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                     let (a, b) = (shell.clone(), shell.clone());
@@ -1020,6 +1052,37 @@ impl Shell {
                     .w_full()
                     .max_w(look::COLUMN)
                     .px_4()
+                    .children(self.archived.clone().map(|(key, title)| {
+                        div()
+                            .mb_2()
+                            .pl_3()
+                            .pr_1p5()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .child(div().flex_1().min_w_0().truncate().child(format!("\"{title}\" diarsipkan")))
+                            .child(Button::new("undo").ghost().small().label("Urungkan").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.archived = None;
+                                    this.cmd(Cmd::Archive(key.clone(), false));
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                Button::new("dismiss-archived")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::from(IconName::X))
+                                    .accessibility_label("Tutup pemberitahuan")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.archived = None;
+                                        cx.notify();
+                                    })),
+                            )
+                    }))
                     .children(self.error.clone().map(|message| {
                         div()
                             .mb_2()
@@ -1327,6 +1390,7 @@ impl Render for Shell {
 }
 
 const DIFF_LIMIT: usize = 200;
+const OFFLINE: &str = "Belum tersambung ke gateway. Pesanmu tetap ada di kotak ini.";
 
 fn list_row(id: (&'static str, usize), on: bool, theme: &gpui_kit::component::Theme) -> Stateful<Div> {
     let hover = theme.muted;
@@ -1390,7 +1454,7 @@ fn verb(tool: &str) -> SharedString {
         "message" => "Mengirim pesan".into(),
         "web_fetch" => "Membuka".into(),
         "spawn" => "Memulai subagent".into(),
-        other => other.to_string().into(),
+        other => other.strip_prefix("mcp_").unwrap_or(other).replace('_', " ").into(),
     }
 }
 

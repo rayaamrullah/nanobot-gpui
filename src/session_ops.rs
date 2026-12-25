@@ -4,14 +4,14 @@
 //!
 //! * `GET /api/webui/sidebar-state` with `Authorization: Bearer <api_token>`
 //!   returns the sidebar state: `pinned_keys`, `title_overrides`,
-//!   `archived_keys`, `session_order`, `view`, ...
+//!   `session_order`, `view`, ...
 //! * Every mutation is WebSocket-only. `POST /api/webui/sidebar-state/update`
 //!   answers `404 {"error":"not_found"}` over HTTP: every non-GET is handed to
 //!   the attachment bridge, which only knows `POST /api/attachments`. Mutations
 //!   therefore go through [`Transport::request`] on the socket the caller
 //!   already holds — see [`SessionOps::new`].
 //! * `sidebar.update` replaces the whole state (`{"state": {...}}`); a partial
-//!   payload is refused with 400 "missing state". Rename, pin and archive
+//!   payload is refused with 400 "missing state". Rename and pin
 //!   therefore read the state first (plain `GET`, which works) and send it back
 //!   with one field changed.
 //! * `session.delete` takes `{"key": "<session key>"}` and answers
@@ -92,10 +92,6 @@ impl SidebarState {
         self.string_list("pinned_keys")
     }
 
-    pub fn archived_keys(&self) -> Vec<String> {
-        self.string_list("archived_keys")
-    }
-
     pub fn title_overrides(&self) -> Map<String, Value> {
         self.0
             .get("title_overrides")
@@ -134,12 +130,6 @@ impl SidebarState {
         toggle_key(&mut keys, session_key, pinned);
         self.set_string_list("pinned_keys", keys);
     }
-
-    pub fn set_archived(&mut self, session_key: &str, archived: bool) {
-        let mut keys = self.archived_keys();
-        toggle_key(&mut keys, session_key, archived);
-        self.set_string_list("archived_keys", keys);
-    }
 }
 
 /// Add or remove one key, keeping the order the gateway already had.
@@ -158,6 +148,11 @@ fn toggle_key(keys: &mut Vec<String>, key: &str, present: bool) {
 /// always the full snapshot, never a patch.
 pub fn sidebar_update_payload(state: &SidebarState) -> Value {
     json!({ "state": state.as_json() })
+}
+
+/// `sessions.archive` payload.
+pub fn archive_payload(session_key: &str, archived: bool) -> Value {
+    json!({ "keys": [session_key], "archived": archived })
 }
 
 /// `session.delete` payload.
@@ -357,10 +352,10 @@ impl<'a, T: Transport> SessionOps<'a, T> {
         Ok(())
     }
 
+    /// Archives live in the session store, not in the sidebar state: the gateway
+    /// silently drops an `archived_keys` field sent through `sidebar.update`.
     pub async fn archive(&self, session_key: &str, archived: bool) -> Result<()> {
-        let mut state = fetch_sidebar_state(&self.creds).await?;
-        state.set_archived(session_key, archived);
-        mutate(self.transport, "sidebar.update", sidebar_update_payload(&state)).await?;
+        mutate(self.transport, "sessions.archive", archive_payload(session_key, archived)).await?;
         Ok(())
     }
 
@@ -468,12 +463,11 @@ mod tests {
     }
 
     #[test]
-    fn archives_and_restores() {
-        let mut state = state();
-        state.set_archived("websocket:a", true);
-        assert_eq!(state.archived_keys(), vec!["websocket:a"]);
-        state.set_archived("websocket:a", false);
-        assert!(state.archived_keys().is_empty());
+    fn archive_payload_names_the_session() {
+        assert_eq!(
+            archive_payload("websocket:a", true),
+            json!({"keys": ["websocket:a"], "archived": true})
+        );
     }
 
     #[test]

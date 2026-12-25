@@ -106,9 +106,13 @@ pub fn edit_suffix(edit: &FileEditEntry) -> String {
 /// The kind is what the viewer colours by, so it is decided here rather than in
 /// the UI: `add`, `del`, `hunk`, `meta` (the `---`/`+++` header) or `ctx`.
 pub fn diff_lines(text: &str) -> Vec<(String, String)> {
+    // Kepala berkas hanya ada sebelum hunk pertama. Setelah itu `---` adalah
+    // baris terhapus yang isinya diawali `--`, misalnya komentar SQL.
+    let mut in_hunk = false;
     text.lines()
         .map(|line| {
-            let kind = if line.starts_with("+++") || line.starts_with("---") {
+            in_hunk |= line.starts_with("@@");
+            let kind = if !in_hunk && (line.starts_with("+++") || line.starts_with("---")) {
                 "meta"
             } else if line.starts_with("@@") {
                 "hunk"
@@ -253,6 +257,13 @@ mod tests {
         edit.phase = "start".into();
         assert_eq!(edit_row(&edit), "± catatan.md · menulis");
         assert!(edit_suffix(&edit).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_line_starting_with_dashes_is_not_a_header() {
+        let lines = diff_lines("--- a.sql\n+++ a.sql\n@@ -1 +1 @@\n--- lama\n+-- baru");
+        let kinds: Vec<&str> = lines.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(kinds, ["meta", "meta", "hunk", "del", "add"]);
     }
 
     #[test]

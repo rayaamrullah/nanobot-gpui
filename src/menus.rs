@@ -14,7 +14,8 @@
 //! composer text asks for, `filter` narrows the list as the user types.
 
 use anyhow::{anyhow, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::time::Duration;
 
 /// Which menu an item belongs to, and therefore which prefix triggers it.
@@ -42,6 +43,8 @@ impl MenuKind {
     }
 }
 
+const MCP: &str = "MCP preset";
+
 /// One row of a menu.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MenuItem {
@@ -52,6 +55,54 @@ pub struct MenuItem {
     pub detail: String,
     /// Text dropped into the composer when the row is picked.
     pub insert: String,
+    /// What an `@` row refers to. The gateway ignores a bare `@name` in the
+    /// text; the reference has to travel next to it.
+    pub refers: Option<Reference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reference {
+    Session { id: String, name: String, key: String, title: String },
+    CliApp { name: String, display_name: String },
+    McpPreset { name: String, display_name: String },
+}
+
+/// The structured fields a message carries for the `@names` in its text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct References {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub session_mentions: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cli_apps: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_presets: Vec<Value>,
+}
+
+/// Match every `@name` in `text` against the rows the menu offered.
+pub fn references(text: &str, items: &[MenuItem]) -> References {
+    let mut found = References::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for word in text.split_whitespace().filter(|w| w.starts_with('@')) {
+        let word = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let Some(item) = items.iter().find(|i| i.insert.eq_ignore_ascii_case(word)) else { continue };
+        if seen.contains(&item.insert.as_str()) {
+            continue;
+        }
+        seen.push(&item.insert);
+        match &item.refers {
+            Some(Reference::Session { id, name, key, title }) => found
+                .session_mentions
+                .push(json!({"id": id, "name": name, "session_key": key, "title": title})),
+            Some(Reference::CliApp { name, display_name }) => {
+                found.cli_apps.push(json!({"name": name, "display_name": display_name}))
+            }
+            Some(Reference::McpPreset { name, display_name }) => {
+                found.mcp_presets.push(json!({"name": name, "display_name": display_name}))
+            }
+            None => {}
+        }
+    }
+    found
 }
 
 /// Everything the three menus can show, plus whatever failed to load.
@@ -157,6 +208,18 @@ struct RawSession {
     title: String,
     #[serde(default)]
     preview: String,
+    #[serde(default)]
+    handle: Option<RawHandle>,
+    #[serde(default)]
+    archived: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawHandle {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
 }
 
 fn yes() -> bool {
@@ -228,7 +291,7 @@ pub async fn load(api_url: &str, api_token: &str) -> MenuData {
         Err(error) => data.errors.push(format!("cli apps: {error:#}")),
     }
     match get_json::<PresetList>(&client, base, "/api/settings/mcp-presets", api_token).await {
-        Ok(list) => data.mentions.extend(apps_from(list.presets, "MCP preset")),
+        Ok(list) => data.mentions.extend(apps_from(list.presets, MCP)),
         Err(error) => data.errors.push(format!("mcp presets: {error:#}")),
     }
     match get_json::<SkillList>(&client, base, "/api/webui/skills", api_token).await {
@@ -264,6 +327,7 @@ fn commands_from(list: CommandList) -> Vec<MenuItem> {
                 label: raw.command.trim().to_string(),
                 detail,
                 insert: raw.command.trim().to_string(),
+                refers: None,
             }
         })
         .collect()
@@ -281,6 +345,7 @@ fn skills_from(list: SkillList) -> Vec<MenuItem> {
                 label: name.clone(),
                 detail: raw.description.trim().to_string(),
                 insert: format!("${name}"),
+                refers: None,
             }
         })
         .collect()
@@ -291,7 +356,9 @@ fn sessions_from(list: SessionList) -> Vec<MenuItem> {
         .into_iter()
         .filter_map(|raw| {
             let chat_id = raw.key.strip_prefix("websocket:")?.to_string();
-            if chat_id.is_empty() {
+            // Without a handle there is no name the gateway could resolve.
+            let handle = raw.handle.filter(|h| !h.name.is_empty())?;
+            if chat_id.is_empty() || raw.archived {
                 return None;
             }
             let title = if !raw.title.trim().is_empty() {
@@ -308,9 +375,15 @@ fn sessions_from(list: SessionList) -> Vec<MenuItem> {
             };
             Some(MenuItem {
                 kind: MenuKind::Mention,
-                label: title.clone(),
-                detail,
-                insert: format!("@{title}"),
+                detail: format!("@{} · {detail}", handle.name),
+                insert: format!("@{}", handle.name),
+                refers: Some(Reference::Session {
+                    id: handle.id,
+                    name: handle.name,
+                    key: raw.key,
+                    title: title.clone(),
+                }),
+                label: title,
             })
         })
         .collect()
@@ -336,11 +409,17 @@ fn apps_from(apps: Vec<RawApp>, kind_label: &str) -> Vec<MenuItem> {
             } else {
                 format!("{kind_label} — {description}")
             };
+            let display_name = label.clone();
             Some(MenuItem {
                 kind: MenuKind::Mention,
                 label,
                 detail,
                 insert: format!("@{name}"),
+                refers: Some(if kind_label == MCP {
+                    Reference::McpPreset { name, display_name }
+                } else {
+                    Reference::CliApp { name, display_name }
+                }),
             })
         })
         .collect()
@@ -413,6 +492,7 @@ mod tests {
             label: label.into(),
             detail: detail.into(),
             insert: label.into(),
+            refers: None,
         }
     }
 
@@ -525,15 +605,22 @@ mod tests {
     #[test]
     fn parses_session_shape() {
         let raw = r#"{"sessions":[
-            {"key":"websocket:abc","title":"Rencana","preview":"baris satu\nbaris dua"},
+            {"key":"websocket:abc","title":"Rencana","preview":"baris satu\nbaris dua","handle":{"id":"h1","name":"seyo"}},
             {"key":"telegram:1","title":"ignored"}
         ]}"#;
         let list: SessionList = serde_json::from_str(raw).unwrap();
         let items = sessions_from(list);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "Rencana");
-        assert_eq!(items[0].detail, "baris satu");
-        assert_eq!(items[0].insert, "@Rencana");
+        assert_eq!(items[0].detail, "@seyo · baris satu");
+        assert_eq!(items[0].insert, "@seyo");
+
+        let found = references("tanya @seyo, lalu @seyo dan @bukan", &items);
+        assert_eq!(
+            serde_json::to_value(&found).unwrap(),
+            json!({"session_mentions": [{"id": "h1", "name": "seyo", "session_key": "websocket:abc", "title": "Rencana"}]})
+        );
+        assert_eq!(references("tanpa sebutan", &items), References::default());
     }
 
     #[test]

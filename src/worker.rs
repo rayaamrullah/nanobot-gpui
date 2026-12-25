@@ -3,13 +3,13 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::gateway::{self, Connection};
 use crate::history::{self, SessionSummary};
-use crate::menus::{self, MenuData};
+use crate::menus::{self, MenuData, References};
 use crate::protocol::{InboundEvent, OutboundEvent, WorkspaceScope};
 use crate::session_ops::{self, SessionOps};
 use crate::workspace::{self, Choice};
@@ -21,9 +21,9 @@ const TOKEN_TTL: Duration = Duration::from_secs(240);
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Open(String),
-    Send { chat_id: String, text: String },
+    Send { chat_id: String, text: String, refs: References },
     /// Topik baru dibuat di gateway hanya saat pesan pertamanya dikirim.
-    SendNew { text: String, scope: Option<WorkspaceScope> },
+    SendNew { text: String, refs: References, scope: Option<WorkspaceScope> },
     Stop(String),
     SetModel(String),
     SetAccess { chat_id: String, path: String, mode: String },
@@ -135,11 +135,10 @@ impl Api {
         );
         match list {
             Ok(mut list) => {
+                list.retain(|s| !s.archived);
                 let mut pinned = Vec::new();
                 if let Ok(state) = state {
-                    let archived = state.archived_keys();
                     let titles = state.title_overrides();
-                    list.retain(|s| !archived.contains(&s.key));
                     for session in &mut list {
                         if let Some(title) = titles.get(&session.key).and_then(Value::as_str) {
                             session.title = title.to_string();
@@ -153,6 +152,14 @@ impl Api {
                 let _ = ui.send(UiEvent::Error(format!("Daftar topik gagal dimuat: {err:#}")));
             }
         }
+    }
+
+    /// Dimuat di belakang: menu boleh telat, percakapan tidak.
+    fn menus(&self, ui: &UnboundedSender<UiEvent>) {
+        let (base, token, ui) = (self.base.clone(), self.token.clone(), ui.clone());
+        tokio::spawn(async move {
+            let _ = ui.send(UiEvent::Menus(menus::load(&base, &token).await));
+        });
     }
 
     async fn models(&self, ui: &UnboundedSender<UiEvent>) {
@@ -212,9 +219,18 @@ pub fn models_from(value: &Value) -> Models {
 /// Satu koneksi, dari bootstrap sampai putus. `Ok(true)` berarti UI sudah tutup.
 async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent>) -> Result<bool> {
     let (base, secret) = config::load()?;
-    let boot = gateway::bootstrap(&base, &secret)
-        .await
-        .context("Gateway nanobot tidak menjawab")?;
+    let boot = gateway::bootstrap(&base, &secret).await.map_err(|err| {
+        let refused = err
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+            .any(|cause| cause.is_connect() || cause.is_request());
+        if refused {
+            let host = base.trim_start_matches("http://");
+            anyhow!("Tidak ada jawaban dari {host}. Nyalakan dengan perintah: nanobot gateway")
+        } else {
+            err.context("Gateway menolak sambungan")
+        }
+    })?;
     let stream = gateway::connect(&gateway::build_ws_url(&boot, "nanobot-gpui")).await?;
     let (tx, mut inbound) = unbounded_channel();
     let link = gateway::spawn(stream, tx);
@@ -227,14 +243,9 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
     };
     let _ = ui.send(UiEvent::Connected);
     tokio::join!(api.sessions(ui), api.models(ui), api.projects(ui));
-    {
-        let (base, token, ui) = (api.base.clone(), api.token.clone(), ui.clone());
-        tokio::spawn(async move {
-            let _ = ui.send(UiEvent::Menus(menus::load(&base, &token).await));
-        });
-    }
+    api.menus(ui);
 
-    let mut pending: Option<String> = None;
+    let mut pending: Option<(String, References)> = None;
     let mut turn = 0u64;
     // Daftar topik berubah; dimuat ulang sekali setelah rentetan event reda.
     let mut stale: Option<tokio::time::Instant> = None;
@@ -244,13 +255,14 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
                 stale = None;
                 api.refresh().await;
                 api.sessions(ui).await;
+                api.menus(ui);
             }
             event = inbound.recv() => {
                 let Some(event) = event else { return Ok(false) };
                 if let InboundEvent::Attached { chat_id } = &event {
-                    if let Some(text) = pending.take() {
+                    if let Some((text, refs)) = pending.take() {
                         let _ = ui.send(UiEvent::Opened(chat_id.clone()));
-                        send(&link, chat_id, text, &mut turn)?;
+                        send(&link, chat_id, text, &refs, &mut turn)?;
                         stale = Some(soon());
                     }
                 }
@@ -276,14 +288,18 @@ fn soon() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_millis(600)
 }
 
-fn send(link: &Connection, chat_id: &str, text: String, turn: &mut u64) -> Result<()> {
+fn send(link: &Connection, chat_id: &str, text: String, refs: &References, turn: &mut u64) -> Result<()> {
     *turn += 1;
-    link.send(OutboundEvent::Message {
+    let mut frame = serde_json::to_value(OutboundEvent::Message {
         chat_id: chat_id.to_string(),
         content: text,
         turn_id: turn_id(*turn),
         webui: true,
-    })
+    })?;
+    if let (Some(frame), Value::Object(refs)) = (frame.as_object_mut(), serde_json::to_value(refs)?) {
+        frame.extend(refs);
+    }
+    link.send_json(frame)
 }
 
 fn turn_id(n: u64) -> String {
@@ -299,7 +315,7 @@ async fn handle(
     link: &Connection,
     api: &Api,
     ui: &UnboundedSender<UiEvent>,
-    pending: &mut Option<String>,
+    pending: &mut Option<(String, References)>,
     turn: &mut u64,
 ) -> Result<()> {
     match cmd {
@@ -310,10 +326,10 @@ async fn handle(
                 Err(err) => UiEvent::HistoryFailed { chat_id, message: format!("{err:#}") },
             });
         }
-        Cmd::Send { chat_id, text } => send(link, &chat_id, text, turn)?,
-        Cmd::SendNew { text, scope } => {
+        Cmd::Send { chat_id, text, refs } => send(link, &chat_id, text, &refs, turn)?,
+        Cmd::SendNew { text, refs, scope } => {
             link.send(OutboundEvent::NewChat { workspace_scope: scope })?;
-            *pending = Some(text);
+            *pending = Some((text, refs));
         }
         Cmd::Stop(chat_id) => {
             *turn += 1;

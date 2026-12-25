@@ -45,7 +45,7 @@ pub fn load() -> Result<(String, String)> {
     let path = config_path()?;
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read nanobot config at {}", path.display()))?;
-    let parsed: RootConfig = serde_json::from_str(&raw)
+    let parsed: RootConfig = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .with_context(|| format!("invalid JSON in {}", path.display()))?;
 
     let ws = parsed
