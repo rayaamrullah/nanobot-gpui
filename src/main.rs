@@ -4,7 +4,9 @@
 // sebagian fungsinya untuk halaman yang belum ada di sini.
 #[allow(dead_code)]
 mod activity;
+mod attach;
 mod config;
+mod find;
 mod gateway;
 #[allow(dead_code)]
 mod history;

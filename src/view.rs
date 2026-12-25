@@ -8,6 +8,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     message_scroller::{MessageScroller, MessageScrollerState},
     spinner::Spinner,
+    tooltip::Tooltip,
     text::{TextView, TextViewState, TextViewStyle},
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar,
 };
@@ -15,14 +16,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
 use crate::activity::diff_lines;
+use crate::attach::{self, Attachment, Source};
+use crate::find::Found;
 use crate::history::SessionSummary;
 use crate::look;
 use crate::session_ops::OwnedJob;
 use crate::menus::{self, MenuData, MenuItem, MenuKind};
-use crate::protocol::{InboundEvent, WorkspaceScope};
+use crate::protocol::{InboundEvent, Media, WorkspaceScope};
 use crate::transcript::{Block, Change, Step, StepState, Steps, Transcript};
-use crate::worker::{self, Cmd, Models, UiEvent};
+use crate::worker::{self, Cmd, Draft, Models, UiEvent};
 use crate::workspace::Choice;
 use crate::{FocusComposer, NewTopic, SearchTopics, ToggleSidebar};
 
@@ -35,6 +42,13 @@ enum Link {
 enum SideRow {
     Header(&'static str),
     Topic(usize),
+}
+
+/// Satu baris hasil pencarian.
+#[derive(Clone)]
+enum Hit {
+    Topic(usize),
+    Message(usize, Found),
 }
 
 /// Dialog di atas jendela.
@@ -77,7 +91,25 @@ pub struct Shell {
     /// Proyek dan akses untuk topik yang belum dikirim.
     draft_scope: WorkspaceScope,
     draft_changed: bool,
+    /// Berkas yang akan ikut pesan berikutnya.
+    files: Vec<Attachment>,
+    /// Dialog berkas sedang terbuka; klik kedua tidak membuka dialog lain.
+    choosing: bool,
+    /// Penghitung lampiran terkirim, untuk alamat sementara.
+    sent: usize,
+    /// Tingkat berpikir yang baru dipilih di topik ini dan belum tercatat di
+    /// daftar topik. `Some(None)` berarti kembali ke bawaan.
+    effort: Option<Option<String>>,
+    /// Gambar kecil menurut alamatnya; `None` berarti sedang atau gagal dimuat.
+    thumbs: HashMap<String, Option<Arc<Image>>>,
+    /// Blok yang dituju hasil pencarian.
+    marked: Option<usize>,
 
+    /// Kata yang hasilnya ada di `found`, dan galatnya kalau gagal.
+    found: Vec<Found>,
+    found_for: String,
+    found_error: bool,
+    _find: Option<Task<()>>,
     search: Option<Entity<InputState>>,
     search_ix: usize,
     error: Option<String>,
@@ -153,6 +185,16 @@ impl Shell {
             projects: Vec::new(),
             draft_scope: WorkspaceScope::default(),
             draft_changed: false,
+            files: test_files(),
+            choosing: false,
+            sent: 0,
+            effort: None,
+            thumbs: HashMap::new(),
+            marked: None,
+            found: Vec::new(),
+            found_for: String::new(),
+            found_error: false,
+            _find: None,
             search: None,
             search_ix: 0,
             error: None,
@@ -214,6 +256,17 @@ impl Shell {
                     self.loading_older = false;
                     self.transcript = self.history(&page.events, page.active);
                     self.reset(cx);
+                    self.marked = page.focus.map(|at| {
+                        // Blok yang terbentuk sampai event itu; langkah pendek
+                        // bisa terlipat sesudahnya, jadi dibatasi.
+                        let blocks = self.history(&page.events[..=at], true).blocks.len();
+                        blocks.saturating_sub(1).min(self.texts.len().saturating_sub(1))
+                    });
+                    if let Some(at) = self.marked.filter(|_| !self.texts.is_empty()) {
+                        self.scroller.update(cx, |s, cx| {
+                            s.scroll_to_item(at, cx);
+                        });
+                    }
                 }
             }
             UiEvent::Older { chat_id, before, page } => {
@@ -224,6 +277,7 @@ impl Shell {
                         self.older = page.older;
                         let older = self.history(&page.events, false);
                         let added = self.transcript.prepend(older);
+                        self.marked = self.marked.map(|at| at + added);
                         let texts: Vec<_> = (0..added).map(|i| self.text_state(i, cx)).collect();
                         self.texts.splice(0..0, texts);
                         self.scroller.update(cx, |s, cx| {
@@ -263,6 +317,46 @@ impl Shell {
                     self.draft_scope = WorkspaceScope { project_path: path, access_mode: access, project_name: String::new() };
                 }
             }
+            UiEvent::SendFailed { draft, message } => {
+                self.error = Some(message);
+                self.opening = false;
+                self.working = false;
+                if matches!(self.transcript.blocks.last(), Some(Block::User { text, .. }) if *text == draft.text) {
+                    self.transcript.blocks.pop();
+                    self.transcript.settle();
+                    self.sync(self.transcript.blocks.len(), cx);
+                }
+                // Yang sudah ditulis sementara itu tidak boleh tertimpa.
+                if self.composer.read(cx).value().trim().is_empty() {
+                    self.composer.update(cx, |s, cx| s.insert(draft.text, window, cx));
+                }
+                if self.files.is_empty() {
+                    self.files = draft.files;
+                }
+            }
+            UiEvent::Found { query, result } => {
+                if query == self.query(cx) {
+                    self.found_error = result.is_err();
+                    self.found = result.unwrap_or_default();
+                    self.found_for = query;
+                }
+            }
+            UiEvent::Thumb { url, png } => {
+                let image = png.map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                if image.is_some() {
+                    self.thumbs.insert(url, image);
+                    // Tinggi barisnya berubah.
+                    self.scroller.update(cx, |s, cx| s.remeasure(cx));
+                }
+            }
+            UiEvent::FileReady(path) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if attach::opens_safely(&name) {
+                    cx.open_with_system(&path);
+                } else {
+                    cx.reveal_path(&path);
+                }
+            }
             UiEvent::Error(message) => {
                 self.error = Some(message);
                 self.archived = None;
@@ -298,6 +392,9 @@ impl Shell {
                 }
             }
             InboundEvent::Error { detail, reason } => {
+                if detail.as_deref() == Some("attachment_rejected") {
+                    self.working = false;
+                }
                 self.error = Some(gateway_error(detail.as_deref(), reason.as_deref()));
                 self.opening = false;
             }
@@ -384,6 +481,9 @@ impl Shell {
         self.close_search(window, cx);
         if self.current.as_deref() != Some(chat_id.as_str()) {
             self.current = Some(chat_id.clone());
+            self.effort = None;
+            self.marked = None;
+            self.drop_thumbs(cx);
             self.older = None;
             self.loading_older = false;
             self.transcript = Transcript::default();
@@ -398,9 +498,40 @@ impl Shell {
         cx.notify();
     }
 
+    /// Buka topik tepat di pesan hasil pencarian.
+    fn open_at(&mut self, chat_id: String, message_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_search(window, cx);
+        if self.current.as_deref() != Some(chat_id.as_str()) {
+            self.effort = None;
+            self.working = false;
+        }
+        self.current = Some(chat_id.clone());
+        self.marked = None;
+        self.drop_thumbs(cx);
+        self.older = None;
+        self.loading_older = false;
+        self.transcript = Transcript::default();
+        self.reset(cx);
+        self.loading = true;
+        self.load_error = None;
+        self.error = None;
+        self.cmd(Cmd::OpenAt { chat_id, message_id });
+        cx.notify();
+    }
+
+    fn pick(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
+        match hit {
+            Hit::Topic(i) => self.open(self.sessions[i].chat_id.clone(), window, cx),
+            Hit::Message(_, found) => self.open_at(found.chat_id, found.message_id, window, cx),
+        }
+    }
+
     fn new_topic(&mut self, _: &NewTopic, window: &mut Window, cx: &mut Context<Self>) {
         self.close_search(window, cx);
         self.current = None;
+        self.effort = None;
+        self.marked = None;
+        self.drop_thumbs(cx);
         self.older = None;
         self.loading_older = false;
         self.loading = false;
@@ -440,7 +571,7 @@ impl Shell {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_string();
-        if text.is_empty() || self.opening || self.loading {
+        if (text.is_empty() && self.files.is_empty()) || self.opening || self.loading {
             return;
         }
         if !matches!(self.link, Link::Online) {
@@ -450,21 +581,128 @@ impl Shell {
         }
         self.error = None;
         let refs = menus::references(&text, self.menu_data.items(MenuKind::Mention));
+        let files = std::mem::take(&mut self.files);
+        let media = files
+            .iter()
+            .map(|f| Media {
+                kind: if f.is_image() { "image" } else if f.is_video() { "video" } else { "file" }.into(),
+                name: f.name.clone(),
+                url: {
+                    self.sent += 1;
+                    // Tempelan tidak punya berkas asal yang bisa dibuka.
+                    match &f.source {
+                        Source::Path(path) => format!("local:{}:{}", self.sent, path.display()),
+                        Source::Bytes(_) => format!("local:{}:", self.sent),
+                    }
+                },
+            })
+            .collect::<Vec<_>>();
+        for (file, media) in files.iter().zip(&media).filter(|(f, _)| f.is_image()) {
+            self.thumbs.insert(media.url.clone(), None);
+            self.cmd(Cmd::LocalThumb { url: media.url.clone(), file: file.clone() });
+        }
+        // Gateway mengganti semua pilihan sekaligus, jadi yang lain ikut dikirim.
+        let options = self.effort.clone().map(|effort| {
+            let fast = self.session().map(|s| s.model_options.codex_fast_mode.clone()).unwrap_or_default();
+            serde_json::json!({ "reasoning_effort": effort, "codex_fast_mode": fast })
+        });
+        let draft = Draft { text: text.clone(), refs, files, options };
         match self.current.clone() {
-            Some(chat_id) => self.cmd(Cmd::Send { chat_id, text: text.clone(), refs }),
+            Some(chat_id) => self.cmd(Cmd::Send { chat_id, draft }),
             None => {
                 self.opening = true;
                 let scope = self.draft_changed.then(|| self.draft_scope.clone());
-                self.cmd(Cmd::SendNew { text: text.clone(), refs, scope });
+                self.cmd(Cmd::SendNew { draft, scope });
             }
         }
         self.working = true;
-        if let Change::From(first) = self.transcript.push_user(&text) {
+        self.marked = None;
+        if let Change::From(first) = self.transcript.push_user(&text, media) {
             self.sync(first, cx);
         }
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         self.composer.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
+    }
+
+    // --------------------------------------------------------- lampiran
+
+    fn add_file(&mut self, file: anyhow::Result<Attachment>, cx: &mut Context<Self>) {
+        if let Err(err) = file.and_then(|file| attach::add(&mut self.files, file)) {
+            self.error = Some(format!("{err:#}"));
+        }
+        cx.notify();
+    }
+
+    fn add_paths<P: AsRef<Path>>(&mut self, paths: &[P], cx: &mut Context<Self>) {
+        for path in paths {
+            self.add_file(Attachment::from_path(path.as_ref()), cx);
+        }
+    }
+
+    fn choose_files(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.choosing, true) {
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                this.choosing = false;
+                match picked {
+                Ok(Ok(Some(paths))) => this.add_paths(&paths, cx),
+                Ok(Err(err)) => {
+                    this.error = Some(format!("Dialog berkas gagal dibuka: {err:#}. Seret berkasnya ke kotak pesan."));
+                    cx.notify();
+                }
+                // Dibatalkan pengguna.
+                _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `true` kalau tempelan ini berupa berkas atau gambar.
+    fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        // Excel dan Word menaruh gambar di samping teks; teksnya yang dipakai.
+        if item.text().is_some_and(|t| !t.trim().is_empty())
+            && !item.entries().iter().any(|e| matches!(e, ClipboardEntry::ExternalPaths(_)))
+        {
+            return false;
+        }
+        let mut taken = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    self.add_file(Attachment::from_image(image.format.mime_type(), image.bytes.clone()), cx);
+                    taken = true;
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    self.add_paths(&paths.0, cx);
+                    taken = true;
+                }
+                _ => {}
+            }
+            if taken {
+                break;
+            }
+        }
+        taken
+    }
+
+    // ----------------------------------------------------- mode berpikir
+
+    /// Preset yang dipakai topik ini.
+    fn preset(&self) -> &str {
+        self.session().and_then(|s| s.model_preset.as_deref()).filter(|p| !p.is_empty()).unwrap_or(&self.models.current)
+    }
+
+    fn effort(&self) -> Option<String> {
+        match &self.effort {
+            Some(chosen) => chosen.clone(),
+            None => self.session().and_then(|s| s.model_options.reasoning_effort.clone()),
+        }
     }
 
     fn pick_menu(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,22 +737,25 @@ impl Shell {
             self.close_search(window, cx);
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Cari topik"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Cari topik atau isi pesan"));
         input.update(cx, |s, cx| s.focus(window, cx));
         self._search_sub = Some(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
                 this.search_ix = 0;
+                this.find(cx);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                let hits = this.hits(cx);
-                if let Some(chat) = hits.get(this.search_ix).map(|&i| this.sessions[i].chat_id.clone()) {
-                    this.open(chat, window, cx);
+                if let Some(hit) = this.hits(cx).get(this.search_ix).cloned() {
+                    this.pick(hit, window, cx);
                 }
             }
             _ => {}
         }));
         self.search = Some(input);
+        self.found.clear();
+        self.found_for.clear();
+        self.found_error = false;
         self.search_ix = 0;
         cx.notify();
     }
@@ -522,17 +763,42 @@ impl Shell {
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.take().is_some() {
             self._search_sub = None;
+            self._find = None;
             self.composer.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
         }
     }
 
-    /// Setiap kata harus ada di judul atau nama topik.
-    fn hits(&self, cx: &App) -> Vec<usize> {
-        let Some(input) = &self.search else { return Vec::new() };
-        let query = input.read(cx).value().to_lowercase();
+    fn query(&self, cx: &App) -> String {
+        self.search.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default()
+    }
+
+    /// Cari isi pesan setelah ketikan berhenti sebentar.
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        if query.chars().count() < 2 {
+            self._find = None;
+            self.found.clear();
+            self.found_for = query;
+            self.found_error = false;
+            return;
+        }
+        self._find = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
+            let _ = this.update(cx, |this, _| {
+                let ids = this.sessions.iter().map(|s| s.chat_id.clone()).collect();
+                // Batas gateway 256 huruf.
+                this.cmd(Cmd::Find { query: query.chars().take(256).collect(), ids });
+            });
+        }));
+    }
+
+    /// Judul yang memuat semua kata, lalu isi pesan yang cocok.
+    fn hits(&self, cx: &App) -> Vec<Hit> {
+        let query = self.query(cx).to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
-        self.sessions
+        let titles = self
+            .sessions
             .iter()
             .enumerate()
             .filter(|(_, s)| {
@@ -540,9 +806,15 @@ impl Shell {
                 let hay = format!("{} @{handle}", s.title).to_lowercase();
                 words.iter().all(|w| hay.contains(w))
             })
-            .map(|(i, _)| i)
-            .take(9)
-            .collect()
+            .map(|(i, _)| Hit::Topic(i))
+            .take(if words.is_empty() { 9 } else { 5 });
+        let bodies = self
+            .found
+            .iter()
+            .filter(|_| !words.is_empty())
+            .filter_map(|f| Some(Hit::Message(self.sessions.iter().position(|s| s.chat_id == f.chat_id)?, f.clone())))
+            .take(6);
+        titles.chain(bodies).collect()
     }
 
     // --------------------------------------------------------- sidebar
@@ -834,6 +1106,7 @@ impl Shell {
     // ------------------------------------------------------- blok pesan
 
     fn render_block(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.want_thumbs(index);
         let Some(block) = self.transcript.blocks.get(index) else { return div().into_any_element() };
         let theme = cx.theme();
         let can_fork = !self.working && self.session().is_some_and(|s| s.channel.is_none());
@@ -849,22 +1122,28 @@ impl Shell {
             )
         });
         let body = match block {
-            Block::User(text) => div()
+            Block::User { text, media } => div()
                 .pt_5()
                 .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.82))
-                        .px_4()
-                        .py_2p5()
-                        .rounded(theme.radius_lg)
-                        .bg(theme.muted)
-                        .text_size(look::TEXT)
-                        .line_height(relative(1.55))
-                        .child(text.clone()),
-                )
+                .flex_col()
+                .items_end()
+                .gap_1p5()
+                .when(!media.is_empty(), |d| d.child(self.render_media(index, media, cx).justify_end()))
+                .when(!text.trim().is_empty() || media.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .max_w(relative(0.82))
+                            .px_4()
+                            .py_2p5()
+                            .rounded(theme.radius_lg)
+                            .bg(theme.muted)
+                            .text_size(look::TEXT)
+                            .line_height(relative(1.55))
+                            .child(if text.trim().is_empty() { "(lampiran)".to_string() } else { text.clone() }),
+                    )
+                })
                 .into_any_element(),
+            Block::Files(media) => self.render_media(index, media, cx).into_any_element(),
             Block::Steps(steps) => self.render_steps(index, steps, cx).into_any_element(),
             Block::Answer { text, streaming } => {
                 let Some(state) = self.texts.get(index).and_then(Option::as_ref) else {
@@ -937,8 +1216,86 @@ impl Shell {
             .w_full()
             .flex()
             .justify_center()
-            .child(div().w_full().max_w(look::COLUMN).px_6().py_1p5().children(older).child(body))
+            .child(div().w_full().max_w(look::COLUMN).px_6().py_1p5().children(older).child(
+                div().when(self.marked == Some(index), |d| {
+                    d.mx(px(-10.)).px(px(10.)).py_1().rounded(theme.radius).bg(theme.primary.opacity(0.1))
+                }).child(body),
+            ))
             .into_any_element()
+    }
+
+    /// Lepas gambar topik sebelumnya, termasuk hasil dekodenya di GPUI.
+    fn drop_thumbs(&mut self, cx: &mut Context<Self>) {
+        for (_, image) in self.thumbs.drain() {
+            if let Some(image) = image {
+                image.remove_asset(cx);
+            }
+        }
+    }
+
+    fn open_media(&mut self, media: &Media, cx: &mut Context<Self>) {
+        let Some(local) = media.url.strip_prefix("local:") else {
+            self.cmd(Cmd::OpenFile(media.clone()));
+            return;
+        };
+        let path = Path::new(local.split_once(':').map_or("", |(_, path)| path));
+        if attach::opens_safely(&media.name) {
+            cx.open_with_system(path);
+        } else {
+            cx.reveal_path(path);
+        }
+    }
+
+    /// Minta gambar kecil untuk blok yang akan digambar, sekali per alamat.
+    fn want_thumbs(&mut self, index: usize) {
+        let Some(Block::User { media, .. } | Block::Files(media)) = self.transcript.blocks.get(index) else { return };
+        let new: Vec<String> = media
+            .iter()
+            .filter(|m| m.kind == "image" && !m.url.is_empty() && !self.thumbs.contains_key(&m.url))
+            .map(|m| m.url.clone())
+            .collect();
+        for url in new {
+            self.thumbs.insert(url.clone(), None);
+            self.cmd(Cmd::Thumb(url));
+        }
+    }
+
+    fn render_media(&self, block: usize, media: &[Media], cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        div().flex().flex_wrap().items_end().gap_1p5().children(media.iter().enumerate().map(|(i, m)| {
+            let name = attach::display_name(&m.name).to_string();
+            let opens = !m.url.is_empty() && !(m.url.starts_with("local:") && m.url.ends_with(':'));
+            let tip: SharedString = if !opens && !m.url.is_empty() {
+                name.clone().into()
+            } else if m.url.is_empty() { "Berkas belum atau tidak lagi tersedia".into() } else { format!("Buka {name}").into() };
+            let file = m.clone();
+            let base = div()
+                .id(SharedString::from(format!("media-{block}-{i}")))
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .overflow_hidden()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .when(opens, |d| {
+                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.open_media(&file, cx)))
+                });
+            match self.thumbs.get(&m.url).cloned().flatten() {
+                Some(image) => {
+                    let (w, h) = attach::fit(&image.bytes, 300., 220.);
+                    base.child(img(image).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain))
+                }
+                None => base
+                    .max_w(px(300.))
+                    .px_2p5()
+                    .py_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(theme.popover)
+                    .child(Icon::from(media_icon(&m.kind)).size_4().text_color(theme.muted_foreground))
+                    .child(div().min_w_0().truncate().child(name)),
+            }
+        }))
     }
 
     fn render_steps(&self, index: usize, steps: &Steps, cx: &Context<Self>) -> impl IntoElement {
@@ -1148,7 +1505,7 @@ impl Shell {
         let theme = cx.theme();
         let scope = self.scope();
         let shell = cx.entity().downgrade();
-        let empty = self.composer.read(cx).value().trim().is_empty();
+        let empty = self.composer.read(cx).value().trim().is_empty() && self.files.is_empty();
         let full = !matches!(scope.access_mode.as_str(), "restricted" | "");
 
         let project = {
@@ -1204,15 +1561,27 @@ impl Shell {
                     }))
                 })
         };
+        let efforts = self
+            .models
+            .efforts
+            .iter()
+            .find(|(name, _)| name == self.preset())
+            .map(|(_, values)| values.clone())
+            .unwrap_or_default();
+        let effort = self.effort();
         let model = {
-            let (shell, models) = (shell, self.models.clone());
+            let (shell, models, effort) = (shell.clone(), self.models.clone(), effort.clone());
+            let mut label = if models.current.is_empty() { "Model".to_string() } else { models.current.clone() };
+            if let Some(effort) = &effort {
+                label = format!("{label} · {}", effort_label(effort));
+            }
             Button::new("model")
                 .ghost()
                 .text_color(theme.muted_foreground)
                 .small()
-                .label(if models.current.is_empty() { "Model".to_string() } else { models.current.clone() })
+                .label(label)
                 .dropdown_caret(true)
-                .tooltip("Model untuk semua topik")
+                .tooltip("Model untuk semua topik, mode berpikir untuk topik ini")
                 .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
                     for (name, id) in &models.presets {
                         let (shell, name) = (shell.clone(), name.clone());
@@ -1221,9 +1590,78 @@ impl Shell {
                             let _ = shell.update(cx, |this, _| this.cmd(Cmd::SetModel(name.clone())));
                         }));
                     }
+                    if !efforts.is_empty() {
+                        menu = menu.separator().label("Mode berpikir");
+                        for value in std::iter::once(None).chain(efforts.iter().cloned().map(Some)) {
+                            let shell = shell.clone();
+                            let label = value.as_deref().map_or_else(|| "Bawaan model".to_string(), effort_label);
+                            menu = menu.item(PopupMenuItem::new(label).checked(value == effort).on_click(move |_, _, cx| {
+                                let _ = shell.update(cx, |this, cx| {
+                                    this.effort = Some(value.clone());
+                                    cx.notify();
+                                });
+                            }));
+                        }
+                    }
                     menu
                 })
         };
+        let context = self.transcript.context.map(|used| {
+            let window = if used.window > 0 {
+                used.window
+            } else {
+                self.models.windows.iter().find(|(name, _)| name == self.preset()).map_or(0, |(_, w)| *w)
+            };
+            let (label, tip) = context_label(used.tokens, window, used.cached_percent);
+            let full = window > 0 && used.tokens * 100 / window >= 80;
+            div()
+                .id("context")
+                .flex_none()
+                .px_1p5()
+                .text_xs()
+                .when(full, |d| d.text_color(theme.danger))
+                .child(label)
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        });
+        let clip = Button::new("attach")
+            .ghost()
+            .small()
+            .text_color(theme.muted_foreground)
+            .icon(Icon::from(IconName::Paperclip))
+            .tooltip("Lampirkan berkas. Bisa juga ditempel atau diseret ke sini.")
+            .accessibility_label("Lampirkan berkas")
+            .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx)));
+        let files = (!self.files.is_empty()).then(|| {
+            div().px_1().pb_2().flex().flex_wrap().gap_1p5().children(self.files.iter().enumerate().map(|(i, file)| {
+                let kind = if file.is_image() { "image" } else if file.is_video() { "video" } else { "file" };
+                div()
+                    .max_w(px(260.))
+                    .pl_2()
+                    .pr_0p5()
+                    .py_0p5()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded(theme.radius)
+                    .bg(theme.muted)
+                    .child(Icon::from(media_icon(kind)).size_4().text_color(theme.muted_foreground))
+                    .child(div().min_w_0().truncate().child(file.name.clone()))
+                    .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(attach::size_label(file.size)))
+                    .child(
+                        Button::new(("remove-file", i))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::from(IconName::X))
+                            .accessibility_label("Batalkan lampiran ini")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if i < this.files.len() {
+                                    this.files.remove(i);
+                                }
+                                cx.notify();
+                            })),
+                    )
+            }))
+        });
         let channel = self.session().and_then(|s| s.channel.clone());
         let send = if self.working && empty {
             Button::new("stop")
@@ -1347,7 +1785,16 @@ impl Shell {
                                     cx.notify();
                                 }
                             }))
-                            .child(Textarea::new(&self.composer).appearance(false).bordered(false).text_size(look::TEXT).aria_label("Pesan"))
+                            .drag_over::<ExternalPaths>({
+                                let color = theme.primary;
+                                move |style, _, _, _| style.border_color(color)
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_paths(&paths.0, cx)))
+                            .children(files)
+                            .child(Textarea::new(&self.composer).on_paste({
+                                let shell = shell.clone();
+                                move |item, _, cx| shell.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
+                            }).appearance(false).bordered(false).text_size(look::TEXT).aria_label("Pesan"))
                             .child(
                                 div()
                                     .mt_1()
@@ -1355,6 +1802,7 @@ impl Shell {
                                     .items_center()
                                     .gap_1()
                                     .text_color(theme.muted_foreground)
+                                    .child(clip)
                                     .map(|d| match channel {
                                         // Proyek dan aksesnya milik gateway, tidak bisa diubah dari sini.
                                         Some(name) => d.child(
@@ -1363,6 +1811,7 @@ impl Shell {
                                         None => d.child(project).child(access),
                                     })
                                     .child(div().flex_1())
+                                    .children(context)
                                     .child(model)
                                     .child(send),
                             ),
@@ -1398,6 +1847,9 @@ impl Shell {
         let hits = self.hits(cx);
         let theme = cx.theme();
         let count = hits.len();
+        let query = self.query(cx);
+        let searching = query.chars().count() >= 2 && self.found_for != query;
+        let first_body = hits.iter().position(|h| matches!(h, Hit::Message(..)));
         div()
             .id("search-backdrop")
             .absolute()
@@ -1442,28 +1894,53 @@ impl Shell {
                             .text_size(look::TEXT),
                     )
                     .child(div().my_1p5().h(px(1.)).bg(theme.border))
-                    .when(hits.is_empty(), |d| {
+                    .when(hits.is_empty() && !searching && !self.found_error, |d| {
                         d.child(
                             div()
                                 .px_3()
                                 .py_4()
                                 .text_color(theme.muted_foreground)
-                                .child("Tidak ada judul yang cocok. Coba satu kata saja, atau nama topik seperti @dova."),
+                                .child("Tidak ada judul atau isi pesan yang cocok. Coba potongan kata yang lebih pendek."),
                         )
                     })
-                    .children(hits.into_iter().enumerate().map(|(i, s)| {
+                    .children(hits.into_iter().enumerate().flat_map(|(i, hit)| {
+                        let (s, found) = match &hit {
+                            Hit::Topic(s) => (*s, None),
+                            Hit::Message(s, found) => (*s, Some(found.preview.clone())),
+                        };
                         let session = &self.sessions[s];
-                        let chat = session.chat_id.clone();
-                        list_row(("hit", i), i == self.search_ix, theme)
-                            .child(div().flex_1().min_w_0().truncate().child(one_line(&session.title)))
-                            .children(session.handle.as_ref().map(|h| {
-                                div().flex_none().text_color(theme.muted_foreground).child(format!("@{}", h.name.trim_start_matches('@')))
-                            }))
+                        let header = (first_body == Some(i)).then(|| {
+                            div().px_3().pt_2().pb_1().text_xs().text_color(theme.muted_foreground).child("Isi pesan").into_any_element()
+                        });
+                        let side = session.channel.clone().or_else(|| {
+                            session.handle.as_ref().map(|h| format!("@{}", h.name.trim_start_matches('@')))
+                        });
+                        let row = list_row(("hit", i), i == self.search_ix, theme)
+                            .when(found.is_some(), |d| d.h(px(50.)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().child(one_line(&session.title)))
+                                    .children(found.map(|text| {
+                                        div().truncate().text_xs().text_color(theme.muted_foreground).child(highlight(&text, &query, theme.primary))
+                                    })),
+                            )
+                            .children(side.map(|name| div().flex_none().text_color(theme.muted_foreground).child(name)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.open(chat.clone(), window, cx)
+                                this.pick(hit.clone(), window, cx)
                             }))
-                    })),
+                            .into_any_element();
+                        header.into_iter().chain([row])
+                    }))
+                    .when(searching || self.found_error, |d| {
+                        d.child(div().px_3().py_2().text_xs().text_color(theme.muted_foreground).child(if searching {
+                            "Mencari isi pesan"
+                        } else {
+                            "Isi pesan gagal dicari. Ubah katanya untuk mencoba lagi."
+                        }))
+                    }),
             )
     }
 
@@ -1615,7 +2092,7 @@ impl Render for Shell {
             None => SharedString::default(),
         };
         // Terkirim, tetapi belum ada langkah atau teks yang masuk.
-        let waiting = self.working && matches!(self.transcript.blocks.last(), Some(Block::User(_)));
+        let waiting = self.working && matches!(self.transcript.blocks.last(), Some(Block::User { .. }));
         div()
             .size_full()
             .relative()
@@ -1709,6 +2186,77 @@ fn list_row(id: (&'static str, usize), on: bool, theme: &gpui_kit::component::Th
         .when(on, |d| d.bg(theme.accent))
 }
 
+/// `NANOBOT_GUI_ATTACH` berisi berkas yang langsung dilampirkan, dipisah `;`.
+/// Dipakai untuk uji, karena dialog berkas tidak bisa diisi otomatis.
+fn test_files() -> Vec<Attachment> {
+    let mut files = Vec::new();
+    for path in std::env::var("NANOBOT_GUI_ATTACH").unwrap_or_default().split(';').filter(|p| !p.is_empty()) {
+        let _ = Attachment::from_path(Path::new(path)).and_then(|file| attach::add(&mut files, file));
+    }
+    files
+}
+
+fn media_icon(kind: &str) -> IconName {
+    match kind {
+        "image" => IconName::Image,
+        "video" => IconName::Video,
+        _ => IconName::FileText,
+    }
+}
+
+fn effort_label(value: &str) -> String {
+    match value {
+        "none" => "Tanpa berpikir",
+        "minimal" => "Minimal",
+        "low" => "Rendah",
+        "medium" => "Sedang",
+        "high" => "Tinggi",
+        "xhigh" => "Sangat tinggi",
+        "max" => "Maksimal",
+        "adaptive" => "Adaptif",
+        other => other,
+    }
+    .to_string()
+}
+
+fn thousands(n: i64) -> String {
+    let digits = n.max(0).to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Teks singkat di kotak pesan dan penjelasannya.
+fn context_label(tokens: i64, window: i64, cached: Option<i64>) -> (String, String) {
+    let cache = cached.map(|p| format!(", {p}% dari cache")).unwrap_or_default();
+    if window <= 0 {
+        let label = format!("{} token", thousands(tokens));
+        let tip = format!("Konteks pada panggilan model terakhir{cache}");
+        return (label, tip);
+    }
+    let percent = tokens * 100 / window;
+    let label = if percent == 0 { "Konteks <1%".into() } else { format!("Konteks {percent}%") };
+    (label, format!("{} dari {} token terpakai{cache}", thousands(tokens), thousands(window)))
+}
+
+/// Tebalkan kemunculan pertama kata yang dicari.
+fn highlight(text: &str, query: &str, color: Hsla) -> StyledText {
+    let (low, query) = (text.to_lowercase(), query.to_lowercase());
+    // Pengecilan huruf bisa menggeser posisi byte; kalau begitu tanpa sorotan.
+    let range = (low.len() == text.len())
+        .then(|| low.find(&query))
+        .flatten()
+        .map(|at| at..at + query.len())
+        .filter(|r| !query.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+    let style = HighlightStyle { color: Some(color), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+    StyledText::new(text.to_string()).with_highlights(range.map(|r| (r, style)))
+}
+
 fn one_line(text: &str) -> SharedString {
     text.split_whitespace().collect::<Vec<_>>().join(" ").into()
 }
@@ -1738,6 +2286,7 @@ fn gateway_error(detail: Option<&str>, reason: Option<&str>) -> String {
     match reason {
         Some("chat_running") => "Tunggu giliran ini selesai sebelum mengubah akses.".into(),
         Some("project_locked") => "Proyek topik ini sudah terkunci. Buat topik baru untuk proyek lain.".into(),
+        Some(why) if detail == Some("attachment_rejected") => format!("Lampiran ditolak gateway: {why}"),
         _ => format!("Gateway menolak permintaan: {}", detail.or(reason).unwrap_or("tanpa keterangan")),
     }
 }
@@ -1784,7 +2333,7 @@ fn step_label(step: &Step) -> String {
 #[cfg(test)]
 mod tests {
     // `gpui_kit::*` membawa makro `test` sendiri, jadi jangan impor semuanya.
-    use super::{age_group, duration};
+    use super::{age_group, duration, context_label};
 
     #[test]
     fn groups_by_local_day() {
@@ -1793,6 +2342,13 @@ mod tests {
         assert_eq!(age_group(Some("2026-12-24T23:59:00"), today), "Kemarin");
         assert_eq!(age_group(Some("2026-12-20T10:00:00"), today), "Minggu ini");
         assert_eq!(age_group(None, today), "Lebih lama");
+    }
+
+    #[test]
+    fn context_reads_naturally() {
+        assert_eq!(context_label(24725, 1_000_000, Some(98)).0, "Konteks 2%");
+        assert_eq!(context_label(24725, 1_000_000, Some(98)).1, "24.725 dari 1.000.000 token terpakai, 98% dari cache");
+        assert_eq!(context_label(900, 0, None).0, "900 token");
     }
 
     #[test]

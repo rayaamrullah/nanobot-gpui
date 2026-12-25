@@ -7,10 +7,12 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+use crate::attach::{self, Attachment, Source};
+use crate::find::{self, Found};
 use crate::gateway::{self, Connection};
 use crate::history::{self, SessionSummary};
 use crate::menus::{self, MenuData, References};
-use crate::protocol::{InboundEvent, OutboundEvent, WorkspaceScope};
+use crate::protocol::{InboundEvent, Media, OutboundEvent, WorkspaceScope};
 use crate::session_ops::{self, OwnedJob, SessionOps};
 use crate::workspace::{self, Choice};
 use crate::{config, settings};
@@ -18,12 +20,29 @@ use crate::{config, settings};
 /// `api_token` berlaku 300 detik, jadi diganti sebelum itu.
 const TOKEN_TTL: Duration = Duration::from_secs(240);
 
+/// Isi satu kiriman.
+#[derive(Debug, Clone, Default)]
+pub struct Draft {
+    pub text: String,
+    pub refs: References,
+    pub files: Vec<Attachment>,
+    /// Pilihan model yang diubah di topik ini, bentuknya persis di kabel.
+    pub options: Option<Value>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Open(String),
-    Send { chat_id: String, text: String, refs: References },
+    /// Buka topik sampai pesan ini ikut termuat.
+    OpenAt { chat_id: String, message_id: String },
+    Find { query: String, ids: Vec<String> },
+    Thumb(String),
+    /// Gambar yang baru dikirim; gateway tidak mengirim balik alamatnya.
+    LocalThumb { url: String, file: Attachment },
+    OpenFile(Media),
+    Send { chat_id: String, draft: Draft },
     /// Topik baru dibuat di gateway hanya saat pesan pertamanya dikirim.
-    SendNew { text: String, refs: References, scope: Option<WorkspaceScope> },
+    SendNew { draft: Draft, scope: Option<WorkspaceScope> },
     Stop(String),
     SetModel(String),
     SetAccess { chat_id: String, path: String, mode: String },
@@ -42,6 +61,9 @@ pub enum Cmd {
 pub struct Models {
     pub current: String,
     pub presets: Vec<(String, String)>,
+    /// Tingkat berpikir yang diterima tiap preset; kosong berarti tidak bisa diatur.
+    pub efforts: Vec<(String, Vec<String>)>,
+    pub windows: Vec<(String, i64)>,
 }
 
 #[derive(Debug)]
@@ -59,6 +81,11 @@ pub enum UiEvent {
     Forked(String),
     HistoryFailed { chat_id: String, message: String },
     Inbound(InboundEvent),
+    /// Pesan tidak jadi terkirim; isinya dikembalikan ke kotak.
+    SendFailed { draft: Draft, message: String },
+    Found { query: String, result: Result<Vec<Found>, String> },
+    Thumb { url: String, png: Option<Vec<u8>> },
+    FileReady(std::path::PathBuf),
     Menus(MenuData),
     Models(Models),
     Projects { choices: Vec<Choice>, path: String, access: String },
@@ -73,6 +100,9 @@ pub struct Page {
     pub older: Option<String>,
     /// Jumlah pesan pengguna sebelum halaman ini.
     pub users_before: usize,
+    /// Event yang dicari, kalau topik dibuka dari hasil pencarian.
+    pub focus: Option<usize>,
+    ids: Vec<String>,
 }
 
 pub fn spawn() -> (UnboundedSender<Cmd>, UnboundedReceiver<UiEvent>) {
@@ -119,6 +149,10 @@ struct Api {
     token: String,
     minted: Instant,
     http: reqwest::Client,
+    /// Izin unggah dari event `ready`.
+    upload: String,
+    finding: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    thumbs: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Api {
@@ -211,6 +245,55 @@ impl Api {
         Ok(page_from(&value))
     }
 
+    /// Riwayat terbaru, disambung halaman lama sampai pesan yang dicari ada.
+    async fn history_until(&self, chat_id: &str, message_id: &str) -> Result<Page> {
+        let mut page = self.history(chat_id, None).await?;
+        for _ in 0..40 {
+            page.focus = page.ids.iter().position(|id| id == message_id);
+            let Some(before) = page.older.clone().filter(|_| page.focus.is_none()) else { break };
+            let older = self.history(chat_id, Some(&before)).await?;
+            page.events.splice(0..0, older.events);
+            page.ids.splice(0..0, older.ids);
+            page.older = older.older;
+            page.users_before = older.users_before;
+        }
+        Ok(page)
+    }
+
+    async fn upload(&self, files: &[Attachment]) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        for file in files {
+            let bytes = match &file.source {
+                Source::Bytes(bytes) => bytes.clone(),
+                Source::Path(path) => std::fs::read(path).map_err(|err| anyhow!("{} tidak bisa dibaca: {err}", file.name))?,
+            };
+            let reply = self
+                .http
+                .post(format!("{}/api/attachments", self.base.trim_end_matches('/')))
+                .bearer_auth(&self.upload)
+                .header("Content-Type", file.mime)
+                .header("X-Attachment-Name", history::encode_segment(&file.name))
+                .body(bytes)
+                .send()
+                .await
+                .map_err(|err| anyhow!("{} gagal diunggah: {err}", file.name))?;
+            let status = reply.status();
+            let body: Value = reply.json().await.unwrap_or_default();
+            let Some(reference) = body.get("reference").and_then(Value::as_str) else {
+                let why = body.get("error").and_then(Value::as_str).map_or_else(|| status.to_string(), str::to_string);
+                return Err(anyhow!("{} ditolak gateway: {why}", file.name));
+            };
+            out.push(serde_json::json!({ "reference": reference, "name": file.name }));
+        }
+        Ok(out)
+    }
+
+    /// Alamat berkas dari gateway; alamat lain tidak pernah diambil.
+    fn media(&self, url: &str) -> Option<reqwest::RequestBuilder> {
+        url.starts_with("/api/media/")
+            .then(|| self.http.get(format!("{}{url}", self.base.trim_end_matches('/'))).bearer_auth(&self.token))
+    }
+
     /// Cabangkan setelah pesan `last`. Nomor pesannya dihitung dari riwayat di
     /// gateway, karena di layar bisa belum semua halaman dimuat.
     async fn fork(&self, link: &Connection, chat_id: &str, title: &str, last: Option<&str>, after: usize) -> Result<String> {
@@ -223,15 +306,17 @@ impl Api {
 
 fn page_from(value: &Value) -> Page {
     let page = value.get("page");
+    let rows = value.get("events").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let (ids, events) = rows
+        .iter()
+        .filter_map(|e| Some((e, serde_json::from_value::<InboundEvent>(e.clone()).ok()?)))
+        .filter(|(_, e)| !matches!(e, InboundEvent::Unknown))
+        .map(|(raw, e)| (raw.get("projection_id").and_then(Value::as_str).unwrap_or("").to_string(), e))
+        .unzip();
     Page {
-        events: match value.get("events") {
-            Some(Value::Array(events)) => events
-                .iter()
-                .filter_map(|e| serde_json::from_value(e.clone()).ok())
-                .filter(|e| !matches!(e, InboundEvent::Unknown))
-                .collect(),
-            _ => Vec::new(),
-        },
+        events,
+        ids,
+        focus: None,
         active: value.get("active_turn_id").and_then(Value::as_str).is_some_and(|t| !t.is_empty()),
         older: page.and_then(|p| p.get("before_cursor")).and_then(Value::as_str).map(str::to_string),
         users_before: page.and_then(|p| p.get("user_message_offset")).and_then(Value::as_u64).unwrap_or(0) as usize,
@@ -275,7 +360,18 @@ pub fn models_from(value: &Value) -> Models {
                 .collect()
         })
         .unwrap_or_default();
-    Models { current: snapshot.model_preset, presets }
+    let rows = value.get("model_presets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let named = |row: &Value| row.get("name").and_then(Value::as_str).map(str::to_string);
+    let efforts = rows
+        .iter()
+        .filter_map(|row| {
+            let values = row.pointer("/model_options/reasoning_effort/values")?.as_array()?;
+            Some((named(row)?, values.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+        })
+        .collect();
+    let windows =
+        rows.iter().filter_map(|row| Some((named(row)?, row.get("context_window_tokens")?.as_i64()?))).collect();
+    Models { current: snapshot.model_preset, presets, efforts, windows }
 }
 
 /// Satu koneksi, dari bootstrap sampai putus. `Ok(true)` berarti UI sudah tutup.
@@ -302,12 +398,15 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
         token: boot.api_token.unwrap_or_default(),
         minted: Instant::now(),
         http: reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?,
+        upload: String::new(),
+        finding: Default::default(),
+        thumbs: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
     };
     let _ = ui.send(UiEvent::Connected);
     tokio::join!(api.sessions(ui), api.models(ui), api.projects(ui));
     api.menus(ui);
 
-    let mut pending: Option<(String, References)> = None;
+    let mut pending: Option<Value> = None;
     let mut turn = 0u64;
     // Daftar topik berubah; dimuat ulang sekali setelah rentetan event reda.
     let mut stale: Option<tokio::time::Instant> = None;
@@ -321,10 +420,13 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
             }
             event = inbound.recv() => {
                 let Some(event) = event else { return Ok(false) };
+                if let InboundEvent::Ready { upload: Some(upload), .. } = &event {
+                    api.upload = upload.token.clone();
+                }
                 if let InboundEvent::Attached { chat_id } = &event {
-                    if let Some((text, refs)) = pending.take() {
+                    if let Some(frame) = pending.take() {
                         let _ = ui.send(UiEvent::Opened(chat_id.clone()));
-                        send(&link, chat_id, text, &refs, &mut turn)?;
+                        send(&link, chat_id, frame, &mut turn)?;
                         stale = Some(soon());
                     }
                 }
@@ -350,17 +452,33 @@ fn soon() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_millis(600)
 }
 
-fn send(link: &Connection, chat_id: &str, text: String, refs: &References, turn: &mut u64) -> Result<()> {
-    *turn += 1;
+/// Bingkai `message` tanpa tujuan. Lampiran diunggah di sini, sebelum topik
+/// baru dibuat, supaya kegagalan tidak meninggalkan topik kosong.
+async fn prepare(api: &Api, draft: &Draft) -> Result<Value> {
     let mut frame = serde_json::to_value(OutboundEvent::Message {
-        chat_id: chat_id.to_string(),
-        content: text,
-        turn_id: turn_id(*turn),
+        chat_id: String::new(),
+        content: draft.text.clone(),
+        turn_id: String::new(),
         webui: true,
     })?;
-    if let (Some(frame), Value::Object(refs)) = (frame.as_object_mut(), serde_json::to_value(refs)?) {
-        frame.extend(refs);
+    if let Value::Object(refs) = serde_json::to_value(&draft.refs)? {
+        for (key, value) in refs {
+            frame[key] = value;
+        }
     }
+    if let Some(options) = &draft.options {
+        frame["model_options"] = options.clone();
+    }
+    if !draft.files.is_empty() {
+        frame["media"] = Value::Array(api.upload(&draft.files).await?);
+    }
+    Ok(frame)
+}
+
+fn send(link: &Connection, chat_id: &str, mut frame: Value, turn: &mut u64) -> Result<()> {
+    *turn += 1;
+    frame["chat_id"] = chat_id.into();
+    frame["turn_id"] = turn_id(*turn).into();
     link.send_json(frame)
 }
 
@@ -377,7 +495,7 @@ async fn handle(
     link: &Connection,
     api: &Api,
     ui: &UnboundedSender<UiEvent>,
-    pending: &mut Option<(String, References)>,
+    pending: &mut Option<Value>,
     turn: &mut u64,
 ) -> Result<()> {
     match cmd {
@@ -388,10 +506,78 @@ async fn handle(
                 Err(err) => UiEvent::HistoryFailed { chat_id, message: format!("{err:#}") },
             });
         }
-        Cmd::Send { chat_id, text, refs } => send(link, &chat_id, text, &refs, turn)?,
-        Cmd::SendNew { text, refs, scope } => {
-            link.send(OutboundEvent::NewChat { workspace_scope: scope })?;
-            *pending = Some((text, refs));
+        Cmd::OpenAt { chat_id, message_id } => {
+            link.send(OutboundEvent::Attach { chat_id: chat_id.clone() })?;
+            let _ = ui.send(match api.history_until(&chat_id, &message_id).await {
+                Ok(page) => UiEvent::History { chat_id, page },
+                Err(err) => UiEvent::HistoryFailed { chat_id, message: format!("{err:#}") },
+            });
+        }
+        Cmd::Find { query, ids } => {
+            let (http, base, token, ui) = (api.http.clone(), api.base.clone(), api.token.clone(), ui.clone());
+            let task = tokio::spawn(async move {
+                let result = find::run(&http, &base, &token, &query, &ids).await.map_err(|err| format!("{err:#}"));
+                let _ = ui.send(UiEvent::Found { query, result });
+            });
+            // Gateway hanya melayani dua pencarian sekaligus; yang lama dibatalkan.
+            if let Ok(mut finding) = api.finding.lock() {
+                if let Some(old) = finding.replace(task.abort_handle()) {
+                    old.abort();
+                }
+            }
+        }
+        Cmd::Thumb(url) => {
+            let Some(request) = api.media(&url) else { return Ok(()) };
+            let (ui, slots) = (ui.clone(), api.thumbs.clone());
+            tokio::spawn(async move {
+                let _slot = slots.acquire().await;
+                let png = async {
+                    let bytes = request.send().await?.error_for_status()?.bytes().await?;
+                    tokio::task::spawn_blocking(move || attach::thumbnail(&bytes)).await?
+                };
+                let png = png.await.ok();
+                let _ = ui.send(UiEvent::Thumb { url, png });
+            });
+        }
+        Cmd::LocalThumb { url, file } => {
+            let ui = ui.clone();
+            tokio::task::spawn_blocking(move || {
+                let png = match file.source {
+                    Source::Bytes(bytes) => attach::thumbnail(&bytes),
+                    Source::Path(path) => std::fs::read(path).map_err(Into::into).and_then(|b| attach::thumbnail(&b)),
+                };
+                let _ = ui.send(UiEvent::Thumb { url, png: png.ok() });
+            });
+        }
+        Cmd::OpenFile(media) => {
+            let name = attach::display_name(&media.name).replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+            let request = api.media(&media.url).ok_or_else(|| anyhow!("{name} sudah tidak ada di gateway."))?;
+            let bytes = request.send().await?.error_for_status()?.bytes().await?;
+            // Satu folder per berkas, supaya nama yang sama tidak saling menimpa.
+            let stamp = media.url.rsplit('/').nth(1).unwrap_or("berkas").to_string();
+            let dir = std::env::temp_dir().join("nanobot-gpui").join(stamp);
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(if name.trim_matches('.').is_empty() { "berkas".to_string() } else { name });
+            std::fs::write(&path, &bytes)?;
+            let _ = ui.send(UiEvent::FileReady(path));
+        }
+        Cmd::Send { chat_id, draft } => {
+            let sent = match prepare(api, &draft).await {
+                Ok(frame) => send(link, &chat_id, frame, turn),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = sent {
+                let _ = ui.send(UiEvent::SendFailed { draft, message: format!("{err:#}") });
+            }
+        }
+        Cmd::SendNew { draft, scope } => {
+            let sent = match prepare(api, &draft).await {
+                Ok(frame) => link.send(OutboundEvent::NewChat { workspace_scope: scope }).map(|_| *pending = Some(frame)),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = sent {
+                let _ = ui.send(UiEvent::SendFailed { draft, message: format!("{err:#}") });
+            }
         }
         Cmd::Stop(chat_id) => {
             *turn += 1;
@@ -451,10 +637,13 @@ mod tests {
     fn model_list_comes_from_the_gateway() {
         let models = models_from(&serde_json::json!({
             "agent": {"model": "a/b", "model_preset": "cepat"},
-            "model_presets": [{"name": "cepat", "model": "a/b"}, {"name": "teliti", "model": "c/d"}]
+            "model_presets": [{"name": "cepat", "model": "a/b", "context_window_tokens": 9,
+                "model_options": {"reasoning_effort": {"values": ["low"]}}}, {"name": "teliti", "model": "c/d"}]
         }));
         assert_eq!(models.current, "cepat");
         assert_eq!(models.presets.len(), 2);
+        assert_eq!(models.efforts[0], ("cepat".to_string(), vec!["low".to_string()]));
+        assert_eq!(models.windows, vec![("cepat".to_string(), 9)]);
     }
 
     #[test]

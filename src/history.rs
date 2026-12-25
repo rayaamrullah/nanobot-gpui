@@ -51,6 +51,20 @@ pub struct SessionSummary {
     /// is what the composer chip shows after a sidebar click.
     #[serde(default)]
     pub workspace_scope: Option<crate::protocol::WorkspaceScope>,
+    #[serde(default)]
+    pub model_preset: Option<String>,
+    #[serde(default)]
+    pub model_options: ModelOptions,
+}
+
+/// Pilihan model per topik; `None` berarti ikut bawaan.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelOptions {
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Dikirim balik apa adanya, karena gateway mengganti semua pilihan sekaligus.
+    #[serde(default)]
+    pub codex_fast_mode: serde_json::Value,
 }
 
 /// One rendered transcript row.
@@ -91,6 +105,10 @@ struct RawSession {
     /// by an older build.
     #[serde(default)]
     workspace_scope: Option<crate::protocol::WorkspaceScope>,
+    #[serde(default)]
+    model_preset: Option<String>,
+    #[serde(default)]
+    model_options: Option<ModelOptions>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -227,6 +245,8 @@ pub async fn list_sessions(api_url: &str, api_token: &str) -> Result<Vec<Session
                 archived: raw.archived,
                 handle: raw.handle.filter(|h| !h.name.trim().is_empty()),
                 workspace_scope: raw.workspace_scope,
+                model_preset: raw.model_preset,
+                model_options: raw.model_options.unwrap_or_default(),
             })
         })
         .collect())

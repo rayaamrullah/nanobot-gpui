@@ -124,6 +124,9 @@ pub enum InboundEvent {
         chat_id: String,
         #[serde(default)]
         client_id: Option<String>,
+        /// Izin mengunggah lampiran, berlaku selama soket ini hidup.
+        #[serde(default)]
+        upload: Option<Upload>,
     },
     Attached {
         #[serde(default)]
@@ -134,6 +137,8 @@ pub enum InboundEvent {
         chat_id: String,
         #[serde(default)]
         text: String,
+        #[serde(default)]
+        media_urls: Vec<Media>,
     },
     Delta {
         #[serde(default)]
@@ -162,6 +167,9 @@ pub enum InboundEvent {
         /// the agent actually ran.
         #[serde(default)]
         tool_events: Vec<ToolEvent>,
+        /// Berkas yang dikirim agent.
+        #[serde(default)]
+        media_urls: Vec<Media>,
     },
     /// A file the agent wrote, with a unified diff once the write finished.
     FileEdit {
@@ -230,6 +238,30 @@ pub enum InboundEvent {
     /// `runtime_model_updated`, `pairing_changed`, ...).
     #[serde(other)]
     Unknown,
+}
+
+/// A file attached to a message. `url` is empty when the file is gone.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct Media {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct Upload {
+    #[serde(default)]
+    pub token: String,
+}
+
+/// The token must not end up in a log line.
+impl std::fmt::Debug for Upload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Upload(..)")
+    }
 }
 
 /// One tool call as the gateway reports it.

@@ -8,7 +8,7 @@
 //! supaya sesi yang dibuka ulang terlihat persis seperti saat berlangsung.
 
 use crate::activity;
-use crate::protocol::{FileEditEntry, InboundEvent, ToolEvent};
+use crate::protocol::{FileEditEntry, InboundEvent, Media, ToolEvent};
 
 /// Teks sebelum tool call dianggap narasi proses kalau sependek ini. Teks yang
 /// lebih panjang kemungkinan besar isi jawaban, jadi tetap tampil.
@@ -61,7 +61,9 @@ impl Steps {
 
 #[derive(Debug, Clone)]
 pub enum Block {
-    User(String),
+    User { text: String, media: Vec<Media> },
+    /// Berkas yang dikirim agent.
+    Files(Vec<Media>),
     Steps(Steps),
     Answer { text: String, streaming: bool },
     Notice(String),
@@ -77,8 +79,18 @@ pub enum Change {
     From(usize),
 }
 
+/// Seberapa penuh konteks model pada panggilan terakhir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUse {
+    pub tokens: i64,
+    /// 0 kalau gateway tidak menyebutkannya.
+    pub window: i64,
+    pub cached_percent: Option<i64>,
+}
+
 #[derive(Debug, Default)]
 pub struct Transcript {
+    pub context: Option<ContextUse>,
     pub blocks: Vec<Block>,
     /// Blok pertama milik giliran agent yang sedang berjalan.
     turn_start: usize,
@@ -91,8 +103,8 @@ impl Transcript {
             match event {
                 // Di riwayat tidak ada gema: tiap pesan dihitung, juga yang kembar,
                 // karena titik cabang ditentukan dari jumlah pesan.
-                InboundEvent::UserMessage { text, .. } => {
-                    out.push_user(if text.trim().is_empty() { "(lampiran)" } else { text });
+                InboundEvent::UserMessage { text, media_urls, .. } => {
+                    out.push_user(text, media_urls.clone());
                 }
                 _ => {
                     out.apply(event);
@@ -116,12 +128,13 @@ impl Transcript {
             out.append(Self::from_events(chunk, false));
         }
         if active {
-            out.turn_start = out.blocks.iter().rposition(|b| matches!(b, Block::User(_))).map_or(out.blocks.len(), |i| i + 1);
+            out.turn_start = out.blocks.iter().rposition(|b| matches!(b, Block::User { .. })).map_or(out.blocks.len(), |i| i + 1);
         }
         out
     }
 
     fn append(&mut self, next: Self) {
+        self.context = next.context.or(self.context);
         self.blocks.extend(next.blocks);
         self.turn_start = self.blocks.len();
     }
@@ -134,6 +147,7 @@ impl Transcript {
                 new.items.splice(0..0, old.items);
             }
         }
+        self.context = self.context.or(older.context);
         let added = older.blocks.len();
         self.blocks.splice(0..0, older.blocks);
         self.turn_start += added;
@@ -144,7 +158,7 @@ impl Transcript {
     /// situ, dan berapa pesan pengguna sesudahnya.
     pub fn fork_point(&self, index: usize) -> (Option<String>, usize) {
         let user = |b: &Block| match b {
-            Block::User(text) => Some(text.clone()),
+            Block::User { text, .. } => Some(text.clone()),
             _ => None,
         };
         let split = (index + 1).min(self.blocks.len());
@@ -153,12 +167,12 @@ impl Transcript {
 
     /// Jawaban penutup sebuah giliran, bukan teks di tengah pekerjaan.
     pub fn closes_turn(&self, index: usize) -> bool {
-        matches!(self.blocks.get(index + 1), None | Some(Block::User(_)))
+        matches!(self.blocks.get(index + 1), None | Some(Block::User { .. }))
     }
 
-    pub fn push_user(&mut self, text: &str) -> Change {
+    pub fn push_user(&mut self, text: &str, media: Vec<Media>) -> Change {
         self.settle();
-        self.blocks.push(Block::User(text.to_string()));
+        self.blocks.push(Block::User { text: text.to_string(), media });
         self.turn_start = self.blocks.len();
         Change::From(self.blocks.len().saturating_sub(2))
     }
@@ -170,16 +184,22 @@ impl Transcript {
 
     pub fn apply(&mut self, event: &InboundEvent) -> Change {
         match event {
-            InboundEvent::UserMessage { text, .. } if !text.trim().is_empty() => {
+            InboundEvent::UserMessage { text, media_urls, .. } if !text.trim().is_empty() || !media_urls.is_empty() => {
                 // Pesan yang dikirim dari sini sudah ditampilkan lebih dulu.
                 if self.turn_start == self.blocks.len() {
-                    if let Some(Block::User(last)) = self.blocks.last() {
-                        if last.trim() == text.trim() {
-                            return Change::None;
+                    let at = self.blocks.len().saturating_sub(1);
+                    if let Some(Block::User { text: last, media }) = self.blocks.last_mut() {
+                        if last.trim() == text.trim() && media.len() == media_urls.len() {
+                            if media_urls.is_empty() {
+                                return Change::None;
+                            }
+                            // Gema membawa alamat berkas yang tadi belum ada.
+                            *media = media_urls.clone();
+                            return Change::From(at);
                         }
                     }
                 }
-                self.push_user(text)
+                self.push_user(text, media_urls.clone())
             }
             InboundEvent::Delta { text, .. } if !text.is_empty() => {
                 if let Some(Block::Answer { text: old, streaming: true }) = self.blocks.last_mut() {
@@ -190,6 +210,17 @@ impl Transcript {
                 Change::From(self.blocks.len() - 1)
             }
             InboundEvent::StreamEnd { text, .. } => self.finish_answer(text.as_deref()),
+            InboundEvent::Message { text, kind, media_urls, .. } if !media_urls.is_empty() => {
+                let first = match kind.as_deref().unwrap_or("") {
+                    "" if !text.trim().is_empty() => match self.finish_answer(Some(text)) {
+                        Change::From(first) => first,
+                        _ => self.blocks.len(),
+                    },
+                    _ => self.blocks.len(),
+                };
+                self.blocks.push(Block::Files(media_urls.clone()));
+                Change::From(first)
+            }
             InboundEvent::Message { text, kind, tool_events, .. } => {
                 if !tool_events.is_empty() {
                     let mut first = self.blocks.len();
@@ -210,7 +241,15 @@ impl Transcript {
                 }
                 Change::From(first)
             }
-            InboundEvent::TurnEnd { outcome, failure_message, latency_ms, .. } => {
+            InboundEvent::TurnEnd { outcome, failure_message, latency_ms, usage, context_window_tokens, .. } => {
+                if let Some(usage) = usage.as_ref().filter(|u| u.context_tokens > 0) {
+                    self.context = Some(ContextUse {
+                        tokens: usage.context_tokens,
+                        window: context_window_tokens.unwrap_or(0),
+                        cached_percent: (usage.prompt_tokens > 0)
+                            .then(|| (usage.cached_tokens * 100 / usage.prompt_tokens).clamp(0, 100)),
+                    });
+                }
                 let start = self.turn_start;
                 self.end_turn(*latency_ms);
                 match outcome.as_deref() {
@@ -433,7 +472,7 @@ mod tests {
     }
     fn shape(t: &Transcript) -> String {
         t.blocks.iter().map(|b| match b {
-            Block::User(_) => 'U', Block::Steps(_) => 'S', Block::Answer { .. } => 'A', Block::Notice(_) => 'N',
+            Block::User { .. } => 'U', Block::Files(_) => 'F', Block::Steps(_) => 'S', Block::Answer { .. } => 'A', Block::Notice(_) => 'N',
         }).collect()
     }
 
@@ -464,7 +503,7 @@ mod tests {
     #[test]
     fn deltas_append_and_final_message_does_not_duplicate() {
         let mut t = Transcript::default();
-        t.push_user("halo");
+        t.push_user("halo", Vec::new());
         assert_eq!(t.apply(&user("halo")), Change::None);
         assert_eq!(t.apply(&ev(json!({"event":"delta","text":"ha"}))), Change::From(1));
         assert_eq!(t.apply(&ev(json!({"event":"delta","text":"i"}))), Change::Append("i".into()));
@@ -524,5 +563,36 @@ mod tests {
         assert_eq!(t.fork_point(2), (Some("lanjut".into()), 1));
         assert!(t.closes_turn(2));
         assert_eq!(t.fork_point(9), (Some("lagi".into()), 0));
+    }
+
+    #[test]
+    fn echo_fills_in_attachment_urls() {
+        let media = |url: &str| Media { kind: "image".into(), name: "a.png".into(), url: url.into() };
+        let mut t = Transcript::default();
+        t.push_user("", vec![media("")]);
+        let echo = ev(json!({"event":"user_message","text":"","media_urls":[{"kind":"image","name":"a.png","url":"/api/media/x/y"}]}));
+        assert_eq!(t.apply(&echo), Change::From(0));
+        assert_eq!(t.blocks.len(), 1);
+        assert!(matches!(&t.blocks[0], Block::User { media: m, .. } if m[0] == media("/api/media/x/y")));
+    }
+
+    #[test]
+    fn files_from_the_agent_follow_its_text() {
+        let t = Transcript::from_events(
+            &[user("kirim"), ev(json!({"event":"message","text":"ini","media_urls":[{"kind":"file","name":"a.pdf"}]})), done()],
+            false,
+        );
+        assert_eq!(t.blocks.len(), 3);
+        assert!(matches!(t.blocks[2], Block::Files(_)));
+    }
+
+    #[test]
+    fn context_use_comes_from_the_last_turn() {
+        let end = ev(json!({"event":"turn_end","usage":{"prompt_tokens":200,"cached_tokens":150,"context_tokens":90},"context_window_tokens":1000}));
+        let mut t = Transcript::from_events(&[user("a"), end], false);
+        let want = Some(ContextUse { tokens: 90, window: 1000, cached_percent: Some(75) });
+        assert_eq!(t.context, want);
+        t.prepend(Transcript::default());
+        assert_eq!(t.context, want);
     }
 }
