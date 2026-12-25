@@ -13,7 +13,7 @@ const QUOTE_LIMIT: usize = 4000;
 #[derive(Default)]
 pub(super) struct Queue {
     pub items: Vec<Draft>,
-    /// Giliran dihentikan atau gagal: tidak ada yang terkirim sendiri.
+    /// Giliran dihentikan, atau pengirimannya gagal: tidak ada yang terkirim sendiri.
     pub held: bool,
 }
 
@@ -35,6 +35,9 @@ pub(super) struct Thread {
     pub task_id: String,
     pub title: SharedString,
     pub loaded: bool,
+    /// Pemuatan yang tersisa setelah tugasnya selesai, supaya jawaban
+    /// terakhirnya ikut terbaca.
+    pub tail: u8,
     pub error: Option<String>,
     pub transcript: Transcript,
     pub texts: Vec<Option<Entity<TextViewState>>>,
@@ -92,6 +95,10 @@ impl Shell {
             queue.held = !queue.items.is_empty();
             return;
         }
+        if self.reloading && self.current.as_deref() == Some(chat_id) {
+            // Dikirim setelah riwayatnya datang.
+            return;
+        }
         self.flush(chat_id, cx);
     }
 
@@ -109,6 +116,7 @@ impl Shell {
         let Some(queue) = self.queues.get_mut(chat_id).filter(|q| index < q.items.len()) else { return };
         let draft = queue.items.remove(index);
         queue.held = false;
+        self.error = None;
         if queue.items.is_empty() {
             self.queues.remove(chat_id);
         }
@@ -146,7 +154,7 @@ impl Shell {
         let theme = cx.theme();
         let queue = self.queues.get(self.current.as_deref()?).filter(|q| !q.items.is_empty())?;
         let note = if queue.held {
-            "Tidak dikirim otomatis karena giliran tadi terhenti"
+            "Ditahan karena giliran tadi terhenti atau pengirimannya gagal"
         } else {
             "Dikirim setelah giliran ini selesai"
         };
@@ -477,6 +485,7 @@ impl Shell {
             task_id: task_id.clone(),
             title,
             loaded: false,
+            tail: 0,
             error: None,
             transcript: Transcript::default(),
             texts: Vec::new(),
@@ -486,9 +495,16 @@ impl Shell {
     }
 
     pub(super) fn refresh_thread(&mut self) {
-        let Some(id) = self.thread.as_ref().map(|t| t.task_id.clone()) else { return };
-        let active = self.tasks.list.iter().any(|(t, _)| t.task_id == id && panels::is_active(t));
-        if let Some(chat_id) = self.current.clone().filter(|_| active) {
+        let Some(thread) = &mut self.thread else { return };
+        let id = thread.task_id.clone();
+        if self.tasks.list.iter().any(|(t, _)| t.task_id == id && panels::is_active(t)) {
+            thread.tail = 2;
+        } else if thread.tail > 0 {
+            thread.tail -= 1;
+        } else {
+            return;
+        }
+        if let Some(chat_id) = self.current.clone() {
             self.cmd(Cmd::TaskThread { chat_id, task_id: id });
         }
     }

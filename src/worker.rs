@@ -164,7 +164,8 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, ui: UnboundedSender<UiEvent>) {
             wait = 1;
         }
         tokio::time::sleep(Duration::from_secs(wait)).await;
-        wait = (wait * 2).min(15);
+        // Gateway ada di komputer yang sama: mencoba sering itu murah.
+        wait = (wait * 2).min(4);
     }
 }
 

@@ -102,6 +102,9 @@ impl Shell {
         if !matches!(self.link, Link::Online) {
             return;
         }
+        if count % 3 == 0 {
+            self.refresh_thread();
+        }
         if self.jobs.open {
             let pending = self.jobs.jobs.iter().any(|j| j.state.pending);
             if count % if pending { 3 } else { 20 } == 0 {
@@ -111,9 +114,6 @@ impl Shell {
             // Supaya jadwal yang gagal ketahuan juga saat halamannya tertutup.
             self.cmd(Cmd::Jobs);
         } else if self.tasks.active() > 0 {
-            if count % 3 == 0 {
-                self.refresh_thread();
-            }
             cx.notify();
         }
     }

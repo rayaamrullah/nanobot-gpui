@@ -85,6 +85,9 @@ pub struct Shell {
     /// Topik dibuka saat agent sedang bekerja: event bisa terlewat atau dobel,
     /// jadi riwayatnya dimuat ulang saat giliran itu selesai.
     joined_midway: bool,
+    /// Riwayat sedang diminta. Pesan yang dikirim sebelum riwayat itu datang
+    /// akan tertimpa di layar, jadi menunggu di antrean dulu.
+    reloading: bool,
     transcript: Transcript,
     texts: Vec<Option<Entity<TextViewState>>>,
     scroller: Entity<MessageScrollerState>,
@@ -221,6 +224,7 @@ impl Shell {
             loading_older: false,
             working: false,
             joined_midway: false,
+            reloading: false,
             transcript: Transcript::default(),
             texts: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
@@ -282,6 +286,7 @@ impl Shell {
                 }
                 self.opening = false;
                 if let Some(chat) = self.current.clone() {
+                    self.reloading = true;
                     self.cmd(Cmd::Open(chat));
                 } else if let Ok(chat) = std::env::var("NANOBOT_GUI_OPEN") {
                     self.open(chat, window, cx);
@@ -289,6 +294,7 @@ impl Shell {
             }
             UiEvent::Disconnected(reason) => {
                 self.link = Link::Offline(reason);
+                self.reloading = false;
                 self.opening = false;
                 self.working = false;
                 self.transcript.settle();
@@ -309,6 +315,7 @@ impl Shell {
             UiEvent::History { chat_id, page } => {
                 if self.current.as_deref() == Some(chat_id.as_str()) {
                     self.loading = false;
+                    self.reloading = false;
                     self.working = page.active;
                     self.joined_midway = page.active;
                     self.older = page.older;
@@ -370,6 +377,10 @@ impl Shell {
                 if self.current.as_deref() == Some(chat_id.as_str()) {
                     self.loading = false;
                     self.load_error = Some(message);
+                    self.reloading = false;
+                    if !self.working {
+                        self.flush(&chat_id, cx);
+                    }
                 }
             }
             UiEvent::Inbound(event) => {
@@ -496,6 +507,7 @@ impl Shell {
             InboundEvent::HistoryInvalidated { .. } => {
                 if let Some(chat) = self.current.clone() {
                     self.loading = true;
+                    self.reloading = true;
                     self.cmd(Cmd::Open(chat));
                 }
             }
@@ -510,7 +522,8 @@ impl Shell {
                 self.working = false;
                 if std::mem::take(&mut self.joined_midway) {
                     if let Some(chat) = self.current.clone() {
-                        self.cmd(Cmd::Open(chat));
+                        self.reloading = true;
+                    self.cmd(Cmd::Open(chat));
                     }
                 }
             }
@@ -527,6 +540,7 @@ impl Shell {
                 if scope == "thread" && !self.working && self.session().is_some_and(|s| s.channel.is_some()) =>
             {
                 if let Some(chat) = self.current.clone() {
+                    self.reloading = true;
                     self.cmd(Cmd::Open(chat));
                 }
             }
@@ -621,6 +635,7 @@ impl Shell {
             self.loading = true;
             self.load_error = None;
             self.error = None;
+            self.reloading = true;
             self.cmd(Cmd::Open(chat_id));
         }
         self.composer.update(cx, |s, cx| s.focus(window, cx));
@@ -650,6 +665,7 @@ impl Shell {
         self.loading = true;
         self.load_error = None;
         self.error = None;
+        self.reloading = true;
         self.cmd(Cmd::OpenAt { chat_id, message_id });
         cx.notify();
     }
@@ -669,6 +685,7 @@ impl Shell {
         self.stop_edit(window, cx);
         self.thread = None;
         self.quote = None;
+        self.reloading = false;
         self.current = None;
         self.effort = None;
         self.marked = None;
@@ -727,7 +744,7 @@ impl Shell {
         self.error = None;
         let Some(draft) = self.take_draft(window, cx) else { return };
         // Perintah seperti /stop memang untuk giliran yang sedang berjalan.
-        match self.current.clone().filter(|_| self.working && !draft.text.starts_with('/')) {
+        match self.current.clone().filter(|_| (self.working || self.reloading) && !draft.text.starts_with('/')) {
             Some(chat) => self.enqueue(chat, draft),
             None => self.dispatch(self.current.clone(), draft, cx),
         }
