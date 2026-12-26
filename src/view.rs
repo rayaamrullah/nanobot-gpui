@@ -422,6 +422,14 @@ impl Shell {
                 self.prune_chosen();
                 self.rebuild_rows(cx);
             }
+            // Topiknya sudah ditinggalkan sebelum sempat dibuat; biarkan jalan di belakang.
+            UiEvent::Opened { chat_id, temporary } if !self.opening => {
+                if temporary {
+                    self.cmd(Cmd::Discard(chat_id));
+                } else {
+                    self.awaiting.insert(chat_id);
+                }
+            }
             UiEvent::Opened { chat_id, temporary } => {
                 self.temporary = if temporary { Temporary::Live } else { Temporary::Off };
                 self.awaiting.insert(chat_id.clone());

@@ -62,6 +62,7 @@ impl Shell {
             let key = self.current.clone().unwrap_or_default();
             cx.default_global::<Drafts>().keep(&key, kept);
         }
+        self.opening = false;
         window.refresh();
     }
 

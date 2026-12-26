@@ -587,7 +587,7 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
     tokio::join!(api.sessions(ui), api.models(ui), api.projects(ui), api.jobs(ui));
     api.menus(ui);
 
-    let mut pending: Option<(Value, Draft)> = None;
+    let mut pending = Waiting::default();
     let mut turn = 0u64;
     // Daftar topik berubah; dimuat ulang sekali setelah rentetan event reda.
     let mut stale: Option<tokio::time::Instant> = None;
@@ -606,13 +606,13 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
                 }
                 // Topik baru ditolak: pesannya dikembalikan, bukan menunggu topik lain.
                 if let InboundEvent::Error { detail, reason } = &event {
-                    if let Some((_, draft)) = pending.take() {
+                    if let Some((_, draft)) = pending.new.pop_front() {
                         let message = crate::view::gateway_error(detail.as_deref(), reason.as_deref());
                         let _ = ui.send(UiEvent::SendFailed { chat_id: None, draft, message });
                     }
                 }
                 if let InboundEvent::Attached { chat_id, temporary, .. } = &event {
-                    if let Some((frame, _)) = pending.take() {
+                    if let Some((frame, _)) = pending.claim(chat_id) {
                         let _ = ui.send(UiEvent::Opened { chat_id: chat_id.clone(), temporary: *temporary });
                         send(&link, chat_id, frame, &mut turn)?;
                         stale = Some(soon());
@@ -713,12 +713,30 @@ fn turn_id(n: u64) -> String {
     format!("gpui-{ms}-{n}")
 }
 
+/// Pesan pertama topik baru yang menunggu gateway memberi id topiknya.
+#[derive(Default)]
+struct Waiting {
+    new: std::collections::VecDeque<(Value, Draft)>,
+    /// Topik lama yang diminta dibuka. Gateway membalasnya dengan tanda yang
+    /// sama seperti topik baru.
+    asked: std::collections::HashSet<String>,
+}
+
+impl Waiting {
+    fn claim(&mut self, chat_id: &str) -> Option<(Value, Draft)> {
+        if self.asked.contains(chat_id) {
+            return None;
+        }
+        self.new.pop_front()
+    }
+}
+
 async fn handle(
     cmd: Cmd,
     link: &Connection,
     api: &Api,
     ui: &UnboundedSender<UiEvent>,
-    pending: &mut Option<(Value, Draft)>,
+    pending: &mut Waiting,
     turn: &mut u64,
 ) -> Result<()> {
     match cmd {
@@ -769,6 +787,7 @@ async fn handle(
         // Ditangani sebelum sampai ke sini, karena memutus sambungan.
         Cmd::Join(_) | Cmd::Local => {}
         Cmd::Open(chat_id) => {
+            pending.asked.insert(chat_id.clone());
             link.send(OutboundEvent::Attach { chat_id: chat_id.clone() })?;
             let (page, ()) = tokio::join!(api.history(&chat_id, None), api.tasks(&chat_id, ui));
             let _ = ui.send(match page {
@@ -777,6 +796,7 @@ async fn handle(
             });
         }
         Cmd::OpenAt { chat_id, message_id } => {
+            pending.asked.insert(chat_id.clone());
             link.send(OutboundEvent::Attach { chat_id: chat_id.clone() })?;
             let (page, ()) = tokio::join!(api.history_until(&chat_id, &message_id), api.tasks(&chat_id, ui));
             let _ = ui.send(match page {
@@ -860,7 +880,7 @@ async fn handle(
         Cmd::SendNew { draft, scope, temporary } => {
             let open = if temporary { OutboundEvent::NewTemporaryChat } else { OutboundEvent::NewChat { workspace_scope: scope } };
             let sent = match prepare(api, &draft).await {
-                Ok(frame) => link.send(open).map(|_| *pending = Some((frame, draft.clone()))),
+                Ok(frame) => link.send(open).map(|_| pending.new.push_back((frame, draft.clone()))),
                 Err(err) => Err(err),
             };
             if let Err(err) = sent {
@@ -1234,6 +1254,18 @@ fn refused(err: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_topics_message_never_goes_to_a_reopened_one() {
+        let draft = |text: &str| Draft { text: text.into(), refs: Default::default(), files: vec![], quotes: vec![], shell: false, options: None };
+        let mut waiting = Waiting::default();
+        waiting.asked.insert("lama".into());
+        waiting.new.push_back((Value::Null, draft("satu")));
+        waiting.new.push_back((Value::Null, draft("dua")));
+        assert!(waiting.claim("lama").is_none());
+        assert_eq!(waiting.claim("baru-1").unwrap().1.text, "satu");
+        assert_eq!(waiting.claim("baru-2").unwrap().1.text, "dua");
+    }
 
     #[test]
     fn load_errors_name_the_cause_not_the_address() {
