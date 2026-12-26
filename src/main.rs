@@ -25,6 +25,7 @@ mod mutate;
 mod prefs;
 #[allow(dead_code)]
 mod protocol;
+mod quote;
 mod remote;
 #[allow(dead_code)]
 mod session_ops;

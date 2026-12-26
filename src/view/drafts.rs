@@ -13,7 +13,7 @@ impl Global for Drafts {}
 pub(super) struct Kept {
     pub text: String,
     pub files: Vec<Attachment>,
-    pub quotes: Vec<String>,
+    pub quotes: Vec<crate::quote::Quote>,
 }
 
 impl Drafts {
@@ -109,8 +109,8 @@ mod tests {
         let mut drafts = Drafts::default();
         drafts.keep("a", text("satu"));
         drafts.keep("a", text("dua"));
-        drafts.keep("a", Kept { quotes: vec!["kutipan".into()], ..Kept::default() });
+        drafts.keep("a", Kept { quotes: vec![crate::quote::Quote::new(false, "kutipan", true)], ..Kept::default() });
         assert_eq!(drafts.0["a"].text, "satu\n\ndua");
-        assert_eq!(drafts.0["a"].quotes, ["kutipan"]);
+        assert_eq!(drafts.0["a"].quotes[0].text, "kutipan");
     }
 }

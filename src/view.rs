@@ -27,6 +27,7 @@ use crate::history::SessionSummary;
 use crate::look;
 use crate::session_ops::OwnedJob;
 use crate::menus::{self, MenuData, MenuItem, MenuKind};
+use crate::quote;
 use crate::protocol::{Goal, InboundEvent, Media, Recovery, WorkspaceScope};
 use crate::transcript::{Block, Change, Step, StepState, Steps, Transcript};
 use crate::worker::{Target, Ticket, self, Cmd, Draft, Models, UiEvent};
@@ -44,6 +45,7 @@ mod library;
 mod linked;
 mod moving;
 mod panels;
+mod replies;
 mod shelf;
 mod status;
 mod strips;
@@ -163,7 +165,7 @@ pub struct Shell {
     files: Vec<Attachment>,
     /// Topik tempat rekaman terakhir dibuat.
     voice_for: Option<String>,
-    quotes: Vec<String>,
+    quotes: Vec<quote::Quote>,
     /// Teks yang sedang dipilih di blok jawaban ini, saat kursor masuk ke tombolnya.
     picked: Option<(usize, String)>,
     queues: HashMap<String, extras::Queue>,
@@ -591,7 +593,7 @@ impl Shell {
                 };
                 if here {
                     self.working = false;
-                    if matches!(self.transcript.blocks.last(), Some(Block::User { text, .. }) if *text == draft.text) {
+                    if matches!(self.transcript.blocks.last(), Some(Block::User { text, .. }) if *text == draft.content()) {
                         self.transcript.blocks.pop();
                         self.transcript.settle();
                         self.sync(self.transcript.blocks.len(), cx);
@@ -1019,14 +1021,14 @@ impl Shell {
         });
         let files = std::mem::take(&mut self.files);
         self.composer.update(cx, |s, cx| s.set_value("", window, cx));
-        // Kutipan tidak berguna untuk shell, jadi menunggu pesan berikutnya.
-        let quotes = if shell { Vec::new() } else { std::mem::take(&mut self.quotes) };
+        // Perintah harus berada di awal pesan, jadi balasannya menunggu pesan berikutnya.
+        let quotes = if shell || text.starts_with('/') { Vec::new() } else { std::mem::take(&mut self.quotes) };
         Some(Draft { text, refs, files, quotes, shell, options })
     }
 
     fn dispatch(&mut self, chat_id: Option<String>, draft: Draft, cx: &mut Context<Self>) {
         let here = chat_id == self.current;
-        let (text, shell) = (draft.text.clone(), draft.shell);
+        let (text, shell) = (draft.content(), draft.shell);
         let mut media = Vec::new();
         if here {
             for file in &draft.files {
@@ -1774,7 +1776,9 @@ impl Shell {
             )
         });
         let body = match block {
-            Block::User { text, media, .. } => div()
+            Block::User { text: content, media, .. } => {
+                let (quotes, text) = quote::split(content);
+                div()
                 .group("question")
                 .pt_5()
                 .flex()
@@ -1782,9 +1786,11 @@ impl Shell {
                 .items_end()
                 .gap_1p5()
                 .when(!media.is_empty(), |d| d.child(self.render_media(index, media, cx).justify_end()))
-                .when(!text.trim().is_empty() || media.is_empty(), |d| {
+                .children(self.render_quoted(index, &quotes, cx))
+                .when(!text.trim().is_empty() || (media.is_empty() && quotes.is_empty()), |d| {
                     d.child(
                         div()
+                            .id(("question", index))
                             .max_w(relative(0.82))
                             .px_4()
                             .py_2p5()
@@ -1792,23 +1798,32 @@ impl Shell {
                             .bg(theme.muted)
                             .text_size(size)
                             .line_height(relative(1.55))
-                            .child(if text.trim().is_empty() { tr!("(lampiran)", "(attachment)").to_string() } else { text.clone() }),
+                            .child(if text.trim().is_empty() { tr!("(lampiran)", "(attachment)").to_string() } else { text.to_string() })
+                            .context_menu(self.message_menu(index, cx)),
                     )
                 })
-                .when(self.can_edit(index), |d| {
-                    d.child(
-                        div().h_6().opacity(0.).group_hover("question", |d| d.opacity(1.)).child(
-                            Button::new(("edit", index))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::from(IconName::Pencil))
-                                .tooltip(tr!("Edit lalu kirim ulang", "Edit and resend"))
-                                .accessibility_label(tr!("Edit lalu kirim ulang", "Edit and resend"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.start_edit(index, window, cx))),
-                        ),
-                    )
-                })
-                .into_any_element(),
+                .child(
+                    div()
+                        .h_6()
+                        .flex()
+                        .gap_1()
+                        .opacity(0.)
+                        .group_hover("question", |d| d.opacity(1.))
+                        .child(self.reply_button(index, tr!("Balas pesan ini", "Reply to this message"), cx))
+                        .when(self.can_edit(index), |d| {
+                            d.child(
+                                Button::new(("edit", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::from(IconName::Pencil))
+                                    .tooltip(tr!("Edit lalu kirim ulang", "Edit and resend"))
+                                    .accessibility_label(tr!("Edit lalu kirim ulang", "Edit and resend"))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.start_edit(index, window, cx))),
+                            )
+                        }),
+                )
+                .into_any_element()
+            }
             Block::Files(media) => self.render_media(index, media, cx).into_any_element(),
             Block::Steps(steps) => self.render_steps(index, steps, cx).into_any_element(),
             Block::Answer { text, streaming } => {
@@ -1828,6 +1843,7 @@ impl Shell {
                 })
                 .inline_code(HighlightStyle { background_color: Some(theme.muted), ..Default::default() });
                 div()
+                    .id(("answer", index))
                     .group("answer")
                     .flex()
                     .flex_col()
@@ -1872,13 +1888,7 @@ impl Shell {
                                             this.picked = state.map(|s| (index, s.read(cx).selected_text()));
                                         }))
                                         .child(
-                                            Button::new(("quote", index))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::from(IconName::TextQuote))
-                                                .tooltip(tr!("Kutip jawaban ini, atau hanya teks yang dipilih", "Quote this answer, or only the selected text"))
-                                                .accessibility_label(tr!("Kutip", "Quote"))
-                                                .on_click(cx.listener(move |this, _, window, cx| this.quote_answer(index, window, cx))),
+                                            self.reply_button(index, tr!("Balas jawaban ini, atau hanya teks yang dipilih", "Reply to this answer, or only the selected text"), cx),
                                         ),
                                 )
                                 .when(can_fork && self.transcript.closes_turn(index), |d| {
@@ -1898,6 +1908,7 @@ impl Shell {
                                 }),
                         )
                     })
+                    .context_menu(self.message_menu(index, cx))
                     .into_any_element()
             }
             Block::Notice(text) => div()
@@ -2559,7 +2570,7 @@ impl Shell {
                                 move |style, _, _, _| style.border_color(color)
                             })
                             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_paths(&paths.0, cx)))
-                            .children(self.render_quotes(cx).into_iter().filter(|_| self.editing.is_none()))
+                            .children(self.render_replies(cx).into_iter().filter(|_| self.editing.is_none()))
                             .when(self.shell_typed(cx), |d| {
                                 let place = if scope.project_path.is_empty() { tr!("folder kerja nanobot", "the nanobot workspace").into() } else { scope.name() };
                                 d.child(

@@ -1,4 +1,4 @@
-//! Kutipan, antrean pesan, lompat antarpesan, setelan tampilan, mengedit
+//! Antrean pesan, lompat antarpesan, setelan tampilan, mengedit
 //! jadwal, dan percakapan lengkap subagent.
 
 use super::*;
@@ -6,9 +6,6 @@ use super::library::Room;
 use crate::jobs::{self, Kind};
 use crate::prefs::{self, Look, Prefs};
 use crate::worker::Page;
-
-/// Batas gateway untuk semua kutipan dalam satu pesan.
-const QUOTE_LIMIT: usize = 4000;
 
 /// Pesan yang menunggu giliran sebuah topik selesai.
 #[derive(Default)]
@@ -45,58 +42,6 @@ pub(super) struct Thread {
 }
 
 impl Shell {
-    // --------------------------------------------------------- kutipan
-
-    pub(super) fn quote_answer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Block::Answer { text, .. }) = self.transcript.blocks.get(index) else { return };
-        let picked = self.picked.take().filter(|(at, t)| *at == index && !t.trim().is_empty()).map(|(_, t)| t);
-        let quote = picked.unwrap_or_else(|| text.clone());
-        let gap = crate::worker::QUOTE_BREAK.len();
-        let used: usize = self.quotes.iter().map(|q| q.chars().count() + gap).sum();
-        let quote: String = quote.trim().chars().take(QUOTE_LIMIT.saturating_sub(used)).collect();
-        if quote.is_empty() {
-            self.error = Some(tr!("Kutipannya sudah mencapai batas 4.000 karakter. Buang salah satu dulu.", "Quotes have reached the 4,000 character limit. Remove one first.").into());
-        } else if !self.quotes.contains(&quote) {
-            self.quotes.push(quote);
-        }
-        self.composer.update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
-    }
-
-    pub(super) fn render_quotes(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let theme = cx.theme();
-        let row = |(i, quote): (usize, &String)| {
-            div()
-                .mx_1()
-                .mb_2()
-                .pl_3()
-                .pr_0p5()
-                .py_1()
-                .flex()
-                .items_center()
-                .gap_2()
-                .rounded(theme.radius)
-                .bg(theme.muted)
-                .child(Icon::from(IconName::TextQuote).size_4().flex_none().text_color(theme.primary))
-                .child(div().flex_1().min_w_0().line_clamp(2).text_ellipsis().text_color(theme.muted_foreground).child(one_line(quote)))
-                .child(
-                    Button::new(("drop-quote", i))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::from(IconName::X))
-                        .accessibility_label(tr!("Batalkan kutipan", "Remove quote"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if i < this.quotes.len() {
-                                this.quotes.remove(i);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .into_any_element()
-        };
-        self.quotes.iter().enumerate().map(row).collect()
-    }
-
     // --------------------------------------------------------- antrean
 
     /// Pesan yang bisa dikirim berikutnya di topik ini, kalau antreannya jalan.
@@ -156,8 +101,9 @@ impl Shell {
 
     pub(super) fn put_back(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
         self.files = draft.files;
-        if !draft.quotes.is_empty() {
-            self.quotes = draft.quotes;
+        // Balasan yang dipilih sementara itu tetap ada.
+        for quote in std::mem::replace(&mut self.quotes, draft.quotes) {
+            quote::add(&mut self.quotes, quote);
         }
         // Spasi di depan membedakan pesan biasa dari perintah shell.
         let text = if !draft.shell && is_shell(&draft.text) { format!(" {}", draft.text) } else { draft.text };
@@ -183,9 +129,9 @@ impl Shell {
                 .child(div().px_2().py_0p5().text_xs().text_color(theme.muted_foreground).child(note))
                 .child(div().id("queue").max_h(px(140.)).overflow_y_scroll().children(queue.items.iter().enumerate().map(
                     |(i, draft)| {
-                        let extra = match (draft.files.len(), !draft.quotes.is_empty()) {
-                            (0, false) => None,
-                            (0, true) => Some(tr!("dengan kutipan", "with a quote").to_string()),
+                        let extra = match (draft.files.len(), draft.quotes.len()) {
+                            (0, 0) => None,
+                            (0, n) => Some(crate::lang::count(trf!("membalas {n} pesan", "replying to {n} messages"))),
                             (n, _) => Some(crate::lang::count(trf!("{n} lampiran", "{n} attachments"))),
                         };
                         let text = if draft.text.is_empty() { tr!("(lampiran)", "(attachment)").into() } else { one_line(&draft.text) };

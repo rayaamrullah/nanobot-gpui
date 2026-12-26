@@ -304,7 +304,7 @@ fn chime() {
 }
 
 /// Awal jawaban tanpa tanda markdown, cukup untuk dua baris notifikasi.
-fn excerpt(text: &str) -> String {
+pub(super) fn excerpt(text: &str) -> String {
     let plain: Vec<&str> = text
         .lines()
         .map(|l| l.trim().trim_start_matches(['#', '>', '-', '*', ' ']))

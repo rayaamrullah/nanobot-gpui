@@ -9,6 +9,7 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+use crate::quote::Quote;
 use crate::attach::{self, Attachment, Source};
 use crate::find::{self, Found};
 use crate::linked::{self, Linked};
@@ -28,8 +29,6 @@ use crate::settings;
 /// `api_token` berlaku 300 detik, jadi diganti sebelum itu.
 const TOKEN_TTL: Duration = Duration::from_secs(240);
 
-/// Pemisah antarkutipan; gateway hanya menerima satu teks.
-pub const QUOTE_BREAK: &str = "\n\n---\n\n";
 
 /// Isi satu kiriman.
 #[derive(Debug, Clone, Default)]
@@ -37,12 +36,19 @@ pub struct Draft {
     pub text: String,
     pub refs: References,
     pub files: Vec<Attachment>,
-    /// Potongan-potongan jawaban yang dibahas pesan ini; hanya dibaca model.
-    pub quotes: Vec<String>,
+    /// Pesan-pesan yang dibalas; ikut dalam isi pesan.
+    pub quotes: Vec<Quote>,
     /// Dijalankan langsung sebagai perintah shell, tanpa agent.
     pub shell: bool,
     /// Pilihan model yang diubah di topik ini, bentuknya persis di kabel.
     pub options: Option<Value>,
+}
+
+impl Draft {
+    /// Isi pesan seperti yang tersimpan di riwayat.
+    pub fn content(&self) -> String {
+        crate::quote::join(&self.quotes, &self.text)
+    }
 }
 
 /// Satu permintaan topik baru. Layar bisa sudah pindah saat topiknya jadi.
@@ -693,7 +699,7 @@ fn soon() -> tokio::time::Instant {
 async fn prepare(api: &Api, draft: &Draft) -> Result<Value> {
     let mut frame = serde_json::to_value(OutboundEvent::Message {
         chat_id: String::new(),
-        content: draft.text.clone(),
+        content: draft.content(),
         turn_id: String::new(),
         webui: true,
     })?;
@@ -711,9 +717,6 @@ async fn prepare(api: &Api, draft: &Draft) -> Result<Value> {
     frame["locale"] = crate::lang::code().into();
     if let Some(options) = &draft.options {
         frame["model_options"] = options.clone();
-    }
-    if !draft.quotes.is_empty() {
-        frame["quoted_context"] = draft.quotes.join(QUOTE_BREAK).into();
     }
     if !draft.files.is_empty() {
         frame["media"] = Value::Array(api.upload(&draft.files).await?);

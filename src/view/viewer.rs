@@ -33,7 +33,12 @@ fn questions(blocks: &[Block], query: &str) -> Vec<(usize, SharedString)> {
     let query = query.trim().to_lowercase();
     let rows = blocks.iter().enumerate().rev().filter_map(|(i, b)| match b {
         Block::User { text, media, .. } => {
-            let text = if text.trim().is_empty() && !media.is_empty() { tr!("(lampiran)", "(attachment)").into() } else { one_line(text) };
+            let own = quote::split(text).1;
+            let text = match own.trim().is_empty() {
+                true if !media.is_empty() => tr!("(lampiran)", "(attachment)").into(),
+                true => one_line(text),
+                false => one_line(own),
+            };
             text.to_lowercase().contains(&query).then_some((i, text))
         }
         _ => None,
