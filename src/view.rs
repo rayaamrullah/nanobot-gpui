@@ -36,6 +36,7 @@ use crate::{FocusComposer, NewTopic, NextQuestion, PrevQuestion, SearchTopics, T
 mod aside;
 mod bulk;
 mod calendar;
+mod drafts;
 mod extras;
 mod folder;
 mod host;
@@ -158,6 +159,8 @@ pub struct Shell {
     draft_changed: bool,
     /// Berkas yang akan ikut pesan berikutnya.
     files: Vec<Attachment>,
+    /// Topik tempat rekaman terakhir dibuat.
+    voice_for: Option<String>,
     quotes: Vec<String>,
     /// Teks yang sedang dipilih di blok jawaban ini, saat kursor masuk ke tombolnya.
     picked: Option<(usize, String)>,
@@ -326,6 +329,7 @@ impl Shell {
             draft_scope: WorkspaceScope::default(),
             draft_changed: false,
             files: test_files(),
+            voice_for: None,
             quotes: Vec::new(),
             picked: None,
             queues: HashMap::new(),
@@ -576,6 +580,8 @@ impl Shell {
                         queue.items.insert(0, draft);
                         queue.held = true;
                     }
+                    // Topik baru gagal dibuat, dan layarnya sudah di topik lain.
+                    None if !here => self.leave_draft(None, drafts::Kept { text: draft.text, files: draft.files, quotes: draft.quotes }, cx),
                     // Topik baru gagal dibuat: gabungkan dengan yang baru ditulis.
                     _ if busy => {
                         let mut draft = draft;
@@ -649,6 +655,7 @@ impl Shell {
         for id in ids {
             self.close_pane(id, window, cx);
         }
+        drafts::forget(keys, cx);
     }
 
     fn on_inbound(&mut self, event: InboundEvent, cx: &mut Context<Self>) {
@@ -821,11 +828,11 @@ impl Shell {
         self.library = None;
         self.thread = None;
         if self.current.as_deref() != Some(chat_id.as_str()) {
+            self.stash(window, cx);
             self.leave_chat();
-            self.stop_edit(window, cx);
-            self.quotes.clear();
             self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
             self.arrive(Some(chat_id.clone()), cx);
+            self.unstash(window, cx);
             self.effort = None;
             self.marked = None;
             self.drop_thumbs(window, cx);
@@ -855,11 +862,11 @@ impl Shell {
         self.jobs.open = false;
         self.shelf_open = false;
         self.library = None;
+        self.stash(window, cx);
         self.leave_chat();
-        self.stop_edit(window, cx);
         self.thread = None;
-        self.quotes.clear();
         self.arrive(Some(chat_id.clone()), cx);
+        self.unstash(window, cx);
         self.marked = None;
         self.drop_thumbs(window, cx);
         self.older = None;
@@ -886,13 +893,13 @@ impl Shell {
         self.jobs.open = false;
         self.shelf_open = false;
         self.library = None;
+        self.stash(window, cx);
         self.leave_chat();
         self.tasks = Tasks { open: self.tasks.open, ..Tasks::default() };
-        self.stop_edit(window, cx);
         self.thread = None;
-        self.quotes.clear();
         self.reloading = false;
         self.arrive(None, cx);
+        self.unstash(window, cx);
         self.effort = None;
         self.marked = None;
         self.drop_thumbs(window, cx);
@@ -1060,11 +1067,23 @@ impl Shell {
             return;
         }
         let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        let chat = self.current.clone();
         cx.spawn(async move |this, cx| {
             let picked = picked.await;
             let _ = this.update(cx, |this, cx| {
                 this.choosing = false;
                 match picked {
+                // Topiknya sudah diganti selagi dialog terbuka.
+                Ok(Ok(Some(paths))) if this.current != chat => {
+                    let mut files = Vec::new();
+                    for path in &paths {
+                        if let Err(err) = Attachment::from_path(path).and_then(|file| attach::add(&mut files, file)) {
+                            this.error = Some(format!("{err:#}"));
+                        }
+                    }
+                    this.leave_draft(chat, drafts::Kept { files, ..Default::default() }, cx);
+                    cx.notify();
+                }
                 Ok(Ok(Some(paths))) => this.add_paths(&paths, cx),
                 Ok(Err(err)) => {
                     this.error = Some(trf!("Dialog berkas gagal dibuka: {err:#}. Seret berkasnya ke kotak pesan.", "The file dialog could not be opened: {err:#}. Drag the file into the message box."));
@@ -1454,7 +1473,11 @@ impl Shell {
         } else if !open && self.fresh.contains(&session.chat_id) {
             (div().size(px(7.)).rounded_full().bg(theme.primary).into_any_element(), tr!("Ada balasan baru", "New reply"))
         } else {
-            return None;
+            if !open && drafts::has(&session.chat_id, cx) {
+                (Icon::from(IconName::Pencil).size_3p5().text_color(theme.muted_foreground).into_any_element(), tr!("Ada tulisan yang belum dikirim", "Unsent draft"))
+            } else {
+                return None;
+            }
         };
         Some(
             div()
@@ -2861,6 +2884,7 @@ impl Shell {
                 .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(tr!("Riwayat topik ini gagal dimuat", "This topic could not be loaded")))
                 .child(div().max_w(px(460.)).text_center().text_color(theme.muted_foreground).child(message.clone()))
                 .child(Button::new("retry").small().label(tr!("Muat ulang", "Reload")).on_click(cx.listener(move |this, _, window, cx| {
+                    this.stash(window, cx);
                     this.current = None;
                     if let Some(chat) = chat.clone() {
                         this.open(chat, window, cx);

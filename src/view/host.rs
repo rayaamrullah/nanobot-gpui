@@ -86,6 +86,7 @@ impl Shell {
                 let id = format!("suara-{}", self.sent);
                 self.cmd(Cmd::Transcribe { id: id.clone(), wav, ms });
                 self.voice = Voice::Reading(id);
+                self.voice_for = self.current.clone();
             }
             Err(why) => self.error = Some(mic_error(why).into()),
         }
@@ -107,6 +108,10 @@ impl Shell {
         }
         self.voice = Voice::Off;
         match result {
+            Ok(text) if !text.trim().is_empty() && self.voice_for != self.current => {
+                self.leave_draft(self.voice_for.clone(), drafts::Kept { text: text.trim().into(), ..Default::default() }, cx);
+                window.refresh();
+            }
             Ok(text) if !text.trim().is_empty() => {
                 let old = self.composer.read(cx).value().to_string();
                 let gap = if old.is_empty() || old.ends_with(char::is_whitespace) { "" } else { " " };
@@ -212,7 +217,9 @@ impl Shell {
     /// Sambungan pindah ke gateway lain; semua yang tampil milik yang lama.
     pub(super) fn on_switched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.link = Link::Connecting;
-        self.panes.clear();
+        for pane in std::mem::take(&mut self.panes) {
+            pane.update(cx, |pane, cx| pane.stash(window, cx));
+        }
         self.share_panes(cx);
         self.new_topic(&NewTopic, window, cx);
         self.queues.clear();
@@ -329,7 +336,14 @@ impl Shell {
             return;
         }
         // Kalau tidak muat lagi, panel terakhir yang terlihat berganti isi.
-        let last = seen.checked_sub(1).and_then(|i| self.panes.get(i)).cloned().filter(|_| !self.fits_pane(window));
+        // Obrolan sementara tidak tersimpan di mana pun, jadi panelnya dilewati.
+        let last = self.panes.iter().take(seen).rev().find(|p| !p.read(cx).is_temporary()).cloned();
+        let last = last.filter(|_| !self.fits_pane(window));
+        if last.is_none() && !self.fits_pane(window) {
+            self.error = Some(tr!("Panel yang ada berisi obrolan sementara. Tutup dulu panelnya, atau lebarkan jendela.", "The open panels hold temporary chats. Close one first, or widen the window.").into());
+            cx.notify();
+            return;
+        }
         self.fill_pane(last, chat_id, window, cx);
     }
 
@@ -344,7 +358,11 @@ impl Shell {
                 continue;
             }
             // Panel penuh: pakai yang isinya bukan anggota grup ini.
-            let spare = self.panes.iter().find(|p| !p.read(cx).current.as_ref().is_some_and(|c| group.contains(c))).cloned();
+            let spare = self.panes.iter().find(|p| {
+                let pane = p.read(cx);
+                !pane.is_temporary() && !pane.current.as_ref().is_some_and(|c| group.contains(c))
+            });
+            let spare = spare.cloned();
             if self.panes.len() < linked::PANES {
                 self.fill_pane(None, Some(other), window, cx);
             } else if spare.is_some() {
@@ -355,10 +373,17 @@ impl Shell {
         }
         if left > 0 {
             let most = linked::PANES + 1;
-            self.error = Some(trf!(
-                "Paling banyak {most} topik bisa berdampingan. {left} topik lain di grup ini tidak dibuka.",
-                "At most {most} topics fit side by side. {left} more in this group were not opened."
-            ));
+            self.error = Some(if self.panes.iter().any(|p| p.read(cx).is_temporary()) {
+                trf!(
+                    "{left} topik di grup ini tidak dibuka, supaya obrolan sementara di panel tidak hilang.",
+                    "{left} topics in this group were not opened, to keep the temporary chat in a panel."
+                )
+            } else {
+                trf!(
+                    "Paling banyak {most} topik bisa berdampingan. {left} topik lain di grup ini tidak dibuka.",
+                    "At most {most} topics fit side by side. {left} more in this group were not opened."
+                )
+            });
         }
         // Panel terakhir bisa tersembunyi, jadi ketikan harus kembali ke sini.
         self.composer.update(cx, |s, cx| s.focus(window, cx));
@@ -394,7 +419,10 @@ impl Shell {
     pub(super) fn close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.panes.iter().position(|p| p.entity_id() == id) else { return };
         let pane = self.panes.remove(at);
-        pane.update(cx, |pane, _| pane.leave_chat());
+        pane.update(cx, |pane, cx| {
+            pane.stash(window, cx);
+            pane.leave_chat();
+        });
         self.share_panes(cx);
         if self.panes.is_empty() && std::mem::take(&mut self.hid_sidebar) {
             self.sidebar = true;
