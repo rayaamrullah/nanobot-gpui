@@ -12,8 +12,9 @@
 //! nama penulisnya supaya agent tahu siapa yang bicara.
 
 const HEAD: &str = "> [!QUOTE]\n";
-const AGENT: &str = "**nanobot:**";
-const USER: &str = "**User:**";
+// WebUI menampilkan kutipan apa adanya, jadi tanpa tanda markdown.
+const AGENT: &str = "nanobot:";
+const USER: &str = "User:";
 
 /// Batas satu potongan yang dipilih, dan pesan utuh yang dibalas.
 const PICKED: usize = 4000;
@@ -101,9 +102,10 @@ pub fn split(content: &str) -> (Vec<Quote>, &str) {
         return plain;
     }
     let author = |part: &str| {
-        [(true, USER), (false, AGENT)]
-            .into_iter()
-            .find_map(|(mine, name)| Some(Quote { mine, text: part.strip_prefix(name)?.strip_prefix('\n')?.to_string() }))
+        // Versi pertama menebalkan namanya.
+        let (name, text) = part.split_once('\n')?;
+        let name = name.strip_prefix("**").and_then(|n| n.strip_suffix("**")).unwrap_or(name);
+        [(true, USER), (false, AGENT)].into_iter().find(|(_, n)| *n == name).map(|(mine, _)| Quote { mine, text: text.to_string() })
     };
     let mut quotes: Vec<Quote> = Vec::new();
     for part in body.split("\n\n---\n\n") {
@@ -146,6 +148,8 @@ mod tests {
         assert_eq!(split(&sent), (quotes, "bandingkan\n\nketiganya"));
         let own = vec![mine("punyaku")];
         assert_eq!(split(&join(&own, "")), (own, ""));
+        let bold = "> [!QUOTE]\n> **User:**\n> punyaku\n>\n> ---\n>\n> **nanobot:**\n> c\n\nlalu?";
+        assert_eq!(split(bold), (vec![mine("punyaku"), agent("c")], "lalu?"));
     }
 
     #[test]
