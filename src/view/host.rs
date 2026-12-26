@@ -335,16 +335,30 @@ impl Shell {
 
     /// Buka topik beserta teman segrupnya. Yang tidak muat menunggu tersembunyi.
     pub(super) fn open_group(&mut self, chat_id: String, others: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut group = others.clone();
+        group.push(chat_id.clone());
         self.open(chat_id, window, cx);
+        let mut left = 0;
         for other in others {
             if self.beside(&other, cx) {
                 continue;
             }
+            // Panel penuh: pakai yang isinya bukan anggota grup ini.
+            let spare = self.panes.iter().find(|p| !p.read(cx).current.as_ref().is_some_and(|c| group.contains(c))).cloned();
             if self.panes.len() < linked::PANES {
                 self.fill_pane(None, Some(other), window, cx);
+            } else if spare.is_some() {
+                self.fill_pane(spare, Some(other), window, cx);
             } else {
-                self.open_beside(Some(other), window, cx);
+                left += 1;
             }
+        }
+        if left > 0 {
+            let most = linked::PANES + 1;
+            self.error = Some(trf!(
+                "Paling banyak {most} topik bisa berdampingan. {left} topik lain di grup ini tidak dibuka.",
+                "At most {most} topics fit side by side. {left} more in this group were not opened."
+            ));
         }
         // Panel terakhir bisa tersembunyi, jadi ketikan harus kembali ke sini.
         self.composer.update(cx, |s, cx| s.focus(window, cx));
