@@ -16,6 +16,11 @@ fn origin(blocks: &[Block], quote: &Quote, before: usize) -> Option<usize> {
     })
 }
 
+/// Nomor balasan, sama seperti di isi pesannya.
+fn numbered(i: usize, quotes: &[Quote]) -> Option<usize> {
+    (quotes.len() > 1).then_some(i + 1)
+}
+
 /// Isi pesan dalam satu baris, tanpa tanda markdown kalau dari agent.
 fn preview(quote: &Quote) -> SharedString {
     let plain = if quote.mine { String::new() } else { shelf::excerpt(&quote.text) };
@@ -45,6 +50,7 @@ impl Shell {
         if !quote.text.is_empty() && !quote::add(&mut self.quotes, quote) {
             self.error = Some(tr!("Pesan yang dibalas sudah terlalu panjang. Buang salah satu dulu.", "The messages you are replying to are too long. Remove one first.").into());
         }
+        self.quotes_scroll.scroll_to_bottom();
         self.composer.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -112,7 +118,8 @@ impl Shell {
         cx.notify();
     }
 
-    fn quote_row(&self, id: ElementId, quote: &Quote, before: usize, cx: &Context<Self>) -> Stateful<Div> {
+    /// `number` hanya untuk balasan ganda.
+    fn quote_row(&self, id: ElementId, number: Option<usize>, quote: &Quote, before: usize, cx: &Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let target = quote.clone();
         div()
@@ -123,6 +130,7 @@ impl Shell {
             .gap_2()
             .cursor_pointer()
             .child(Icon::from(IconName::Reply).size_4().flex_none().text_color(theme.primary))
+            .children(number.map(|n| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(theme.primary).child(n.to_string())))
             .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).child(author(quote)))
             .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(preview(quote)))
             .on_click(cx.listener(move |this, _, _, cx| this.go_origin(&target, before, cx)))
@@ -140,7 +148,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(self.quote_row(("reply-row", i).into(), quote, usize::MAX, cx).flex_1())
+                .child(self.quote_row(("reply-row", i).into(), numbered(i, &self.quotes), quote, usize::MAX, cx).flex_1())
                 .child(
                     Button::new(("drop-reply", i))
                         .ghost()
@@ -161,7 +169,9 @@ impl Shell {
                 .mx_1()
                 .mb_2()
                 .py_0p5()
-                .max_h(px(128.))
+                // Baris kesembilan tampil separuh, tanda bahwa daftarnya bisa digulir.
+                .max_h(px(259.))
+                .track_scroll(&self.quotes_scroll)
                 .overflow_y_scroll()
                 .rounded(theme.radius)
                 .bg(theme.muted)
@@ -174,7 +184,7 @@ impl Shell {
         let theme = cx.theme();
         (!quotes.is_empty()).then(|| {
             div().max_w(relative(0.82)).flex().flex_col().items_end().gap_1().children(quotes.iter().enumerate().map(|(i, quote)| {
-                self.quote_row(SharedString::from(format!("quoted-{index}-{i}")).into(), quote, index, cx)
+                self.quote_row(SharedString::from(format!("quoted-{index}-{i}")).into(), numbered(i, quotes), quote, index, cx)
                     .max_w_full()
                     .px_2()
                     .py_0p5()

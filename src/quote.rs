@@ -9,7 +9,8 @@
 //! ```
 //!
 //! Kalau lebih dari satu, atau membalas pesan sendiri, tiap potongan diawali
-//! nama penulisnya supaya agent tahu siapa yang bicara.
+//! nama penulisnya supaya agent tahu siapa yang bicara. Balasan ganda juga
+//! bernomor, sama seperti di layar: "yang kedua" berarti sama bagi keduanya.
 
 const HEAD: &str = "> [!QUOTE]\n";
 // WebUI menampilkan kutipan apa adanya, jadi tanpa tanda markdown.
@@ -75,8 +76,11 @@ pub fn join(quotes: &[Quote], text: &str) -> String {
         // Bentuk WebUI: kutipan tunggal selalu dari jawaban agent.
         [one] if !one.mine => one.text.clone(),
         many => {
-            let part = |q: &Quote| format!("{}\n{}", if q.mine { USER } else { AGENT }, q.text);
-            many.iter().map(part).collect::<Vec<_>>().join("\n\n---\n\n")
+            let part = |(i, q): (usize, &Quote)| {
+                let number = if many.len() > 1 { format!("{}. ", i + 1) } else { String::new() };
+                format!("{number}{}\n{}", if q.mine { USER } else { AGENT }, q.text)
+            };
+            many.iter().enumerate().map(part).collect::<Vec<_>>().join("\n\n---\n\n")
         }
     };
     let lines: Vec<String> = body.lines().map(|l| if l.is_empty() { ">".into() } else { format!("> {l}") }).collect();
@@ -102,9 +106,10 @@ pub fn split(content: &str) -> (Vec<Quote>, &str) {
         return plain;
     }
     let author = |part: &str| {
-        // Versi pertama menebalkan namanya.
+        // Versi pertama menebalkan namanya dan belum bernomor.
         let (name, text) = part.split_once('\n')?;
         let name = name.strip_prefix("**").and_then(|n| n.strip_suffix("**")).unwrap_or(name);
+        let name = name.split_once(". ").filter(|(n, _)| n.parse::<usize>().is_ok()).map_or(name, |(_, name)| name);
         [(true, USER), (false, AGENT)].into_iter().find(|(_, n)| *n == name).map(|(mine, _)| Quote { mine, text: text.to_string() })
     };
     let mut quotes: Vec<Quote> = Vec::new();
@@ -145,8 +150,10 @@ mod tests {
     fn several_replies_keep_their_authors() {
         let quotes = vec![agent("a\n\n---\n\nb"), mine("punyaku"), agent("c")];
         let sent = join(&quotes, "bandingkan\n\nketiganya");
+        assert!(sent.contains("> 2. User:\n> punyaku\n") && sent.contains("> 3. nanobot:\n> c\n"));
         assert_eq!(split(&sent), (quotes, "bandingkan\n\nketiganya"));
         let own = vec![mine("punyaku")];
+        assert!(!join(&own, "").contains("1."), "satu balasan tidak perlu nomor");
         assert_eq!(split(&join(&own, "")), (own, ""));
         let bold = "> [!QUOTE]\n> **User:**\n> punyaku\n>\n> ---\n>\n> **nanobot:**\n> c\n\nlalu?";
         assert_eq!(split(bold), (vec![mine("punyaku"), agent("c")], "lalu?"));

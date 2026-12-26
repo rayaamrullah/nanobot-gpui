@@ -166,6 +166,7 @@ pub struct Shell {
     /// Topik tempat rekaman terakhir dibuat.
     voice_for: Option<String>,
     quotes: Vec<quote::Quote>,
+    quotes_scroll: ScrollHandle,
     /// Teks yang sedang dipilih di blok jawaban ini, saat kursor masuk ke tombolnya.
     picked: Option<(usize, String)>,
     queues: HashMap<String, extras::Queue>,
@@ -336,6 +337,7 @@ impl Shell {
             files: test_files(),
             voice_for: None,
             quotes: Vec::new(),
+            quotes_scroll: ScrollHandle::new(),
             picked: None,
             queues: HashMap::new(),
             thread: None,
