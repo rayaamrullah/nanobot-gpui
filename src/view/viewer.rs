@@ -117,7 +117,7 @@ impl Shell {
         let media = viewer.items[viewer.at].clone();
         let zoom = viewer.zoom;
         let room = window.viewport_size();
-        let half = if self.owner.is_some() || self.split.is_some() { 0.5 } else { 1. };
+        let half = if self.owner.is_some() { self.share } else { 1. };
         let (max_w, max_h) = (f32::from(room.width) * half - 48., f32::from(room.height) - 110.);
         let button = |id: &'static str, icon: IconName, label: &'static str| {
             Button::new(id).ghost().small().icon(Icon::from(icon)).tooltip(label).accessibility_label(label)

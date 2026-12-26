@@ -17,6 +17,7 @@ mod gateway;
 mod history;
 mod jobs;
 mod library;
+mod linked;
 mod look;
 #[allow(dead_code)]
 mod menus;
@@ -32,6 +33,7 @@ mod settings;
 mod transcript;
 mod view;
 mod voice;
+mod webcard;
 mod worker;
 mod workspace;
 

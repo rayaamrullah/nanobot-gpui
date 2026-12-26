@@ -212,7 +212,8 @@ impl Shell {
     /// Sambungan pindah ke gateway lain; semua yang tampil milik yang lama.
     pub(super) fn on_switched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.link = Link::Connecting;
-        self.split = None;
+        self.panes.clear();
+        self.share_panes(cx);
         self.new_topic(&NewTopic, window, cx);
         self.queues.clear();
         self.awaiting.clear();
@@ -317,13 +318,20 @@ impl Shell {
 
     /// Buka topik di panel kedua, atau panel kosong untuk topik baru.
     pub(super) fn open_beside(&mut self, chat_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = match &self.split {
-            Some(pane) => pane.clone(),
+        if chat_id.as_ref().is_some_and(|chat| self.beside(chat, cx)) {
+            return;
+        }
+        // Kalau tidak muat lagi, panel terakhir yang berganti isi.
+        let last = self.panes.last().cloned().filter(|_| !self.fits_pane(window));
+        let pane = match last {
+            Some(pane) => pane,
             None => {
                 let owner = cx.weak_entity();
                 let pane = cx.new(|cx| Shell::build(Some(owner), window, cx));
-                self.split = Some(pane.clone());
-                if self.sidebar && window.viewport_size().width < px(1360.) {
+                self.panes.push(pane.clone());
+                self.share_panes(cx);
+                // Tiap panel butuh kira-kira 552 px supaya daftar topiknya tetap muat.
+                if self.sidebar && f32::from(window.viewport_size().width) < 256. + 552. * (self.panes.len() as f32 + 1.) {
                     self.sidebar = false;
                     self.hid_sidebar = true;
                 }
@@ -341,10 +349,12 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn close_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.split.take() else { return };
+    pub(super) fn close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.panes.iter().position(|p| p.entity_id() == id) else { return };
+        let pane = self.panes.remove(at);
         pane.update(cx, |pane, _| pane.leave_chat());
-        if std::mem::take(&mut self.hid_sidebar) {
+        self.share_panes(cx);
+        if self.panes.is_empty() && std::mem::take(&mut self.hid_sidebar) {
             self.sidebar = true;
         }
         self.composer.update(cx, |s, cx| s.focus(window, cx));
@@ -352,9 +362,18 @@ impl Shell {
     }
 
     /// Topik lain yang segrup dengan topik ini di WebUI.
-    pub(super) fn partner(&self, key: &str) -> Option<&SessionSummary> {
-        let group = self.groups.iter().find(|g| g.iter().any(|k| k == key))?;
-        group.iter().filter(|k| *k != key).find_map(|k| self.by_key(k)).filter(|s| !s.archived)
+    pub(super) fn partners(&self, key: &str) -> Vec<&SessionSummary> {
+        let group = self.groups.iter().find(|g| g.iter().any(|k| k == key));
+        group.into_iter().flatten().filter(|k| *k != key).filter_map(|k| self.by_key(k)).filter(|s| !s.archived).collect()
+    }
+
+    /// Sebutan untuk teman segrupnya di menu.
+    pub(super) fn partner_label(&self, key: &str) -> Option<SharedString> {
+        match self.partners(key).as_slice() {
+            [] => None,
+            [one] => Some(trf!("\"{}\"", "\"{}\"", one_line(&one.title)).into()),
+            many => Some(trf!("{} topik lain", "{} other topics", many.len()).into()),
+        }
     }
 
     pub(super) fn render_pane_head(&self, title: SharedString, cx: &Context<Self>) -> impl IntoElement {
@@ -408,10 +427,10 @@ impl Shell {
                             return;
                         }
                         // Pemiliknya mengubah panel ini juga, jadi ditunda sampai klik selesai.
-                        let owner = this.owner.clone();
+                        let (owner, id) = (this.owner.clone(), cx.entity_id());
                         window.defer(cx, move |window, cx| {
                             if let Some(owner) = owner {
-                                let _ = owner.update(cx, |main, cx| main.close_split(window, cx));
+                                let _ = owner.update(cx, |main, cx| main.close_pane(id, window, cx));
                             }
                         });
                     })),

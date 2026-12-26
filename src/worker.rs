@@ -11,6 +11,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::attach::{self, Attachment, Source};
 use crate::find::{self, Found};
+use crate::linked::{self, Linked};
+use crate::webcard::{self, Card};
 use crate::library;
 use crate::jobs::{self, Job};
 use crate::gateway::{self, Connection};
@@ -104,6 +106,12 @@ pub enum Cmd {
     SkillText(String),
     /// Pemakaian token 30 hari.
     Usage,
+    /// Server MCP, aplikasi, channel, dan permintaan akses.
+    Linked,
+    /// `action` persis di kabel; `name` nama layanan atau kode permintaan.
+    LinkAct { action: &'static str, name: String },
+    /// Pratinjau satu tautan; gateway yang membuka situsnya.
+    Card(String),
     Transcribe { id: String, wav: Vec<u8>, ms: u64 },
     /// `chat_id` hanya alamat balasan; isinya tidak berubah.
     Restart(Option<String>),
@@ -173,6 +181,9 @@ pub enum UiEvent {
     Skills(Result<Vec<library::Skill>, String>),
     SkillText { name: String, result: Result<String, String> },
     Usage(Result<library::Usage, String>),
+    Linked(Result<Linked, String>),
+    LinkAct(Result<(bool, String), String>),
+    Card { url: String, card: Option<Card> },
     Tasks { chat_id: String, tasks: Vec<SubagentTask> },
     Error(String),
     /// `Ok(None)` berarti yang terpasang sudah terbaru.
@@ -254,6 +265,8 @@ struct Api {
     upload: String,
     finding: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     thumbs: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Gateway menolak lebih dari empat pratinjau sekaligus, dan WebUI ikut memakainya.
+    cards: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Api {
@@ -568,6 +581,7 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
         upload: String::new(),
         finding: Default::default(),
         thumbs: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        cards: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
     };
     let _ = ui.send(UiEvent::Connected);
     tokio::join!(api.sessions(ui), api.models(ui), api.projects(ui), api.jobs(ui));
@@ -1004,6 +1018,44 @@ async fn handle(
         Cmd::Usage => {
             let result = api.json("/api/settings/usage?details=true").await.and_then(|v| library::usage(&v));
             let _ = ui.send(UiEvent::Usage(result.map_err(|err| trf!("Pemakaian token gagal dimuat: {err:#}", "Token usage could not be loaded: {err:#}"))));
+        }
+        Cmd::Linked => {
+            let result = tokio::try_join!(
+                api.json("/api/settings/mcp-presets"),
+                api.json("/api/settings/cli-apps?installed_only=1"),
+                api.json("/api/settings/nanobot-features"),
+                api.json("/api/settings/pairing"),
+            )
+            .map(|(mcp, apps, features, pairing)| Linked {
+                mcp: linked::mcp(&mcp),
+                apps: linked::apps(&apps),
+                channels: linked::channels(&features),
+                requests: linked::requests(&pairing),
+            });
+            let _ = ui.send(UiEvent::Linked(result.map_err(|err| trf!("Sambungan gagal dimuat: {err:#}", "Connections could not be loaded: {err:#}"))));
+        }
+        Cmd::LinkAct { action, name } => {
+            let key = if action.starts_with("settings.pairing.") { "code" } else { "name" };
+            // Mengecek server MCP bisa menyalakan programnya dulu.
+            // Di belakang, supaya pesan yang masuk tidak ikut menunggu.
+            let (link, ui) = (link.clone(), ui.clone());
+            tokio::spawn(async move {
+                let result = link.request(action, serde_json::json!({ key: name }), Duration::from_secs(60)).await;
+                let _ = ui.send(UiEvent::LinkAct(result.map(|v| linked::outcome(&v)).map_err(|err| trf!("Gagal: {err:#}", "Failed: {err:#}"))));
+            });
+        }
+        Cmd::Card(url) => {
+            let request = api
+                .http
+                .post(format!("{}/api/link-preview", api.base.trim_end_matches('/')))
+                .bearer_auth(&api.token)
+                .json(&serde_json::json!({ "url": url }));
+            let (ui, slots) = (ui.clone(), api.cards.clone());
+            tokio::spawn(async move {
+                let _slot = slots.acquire().await;
+                let card = async { request.send().await?.error_for_status()?.json::<Value>().await }.await;
+                let _ = ui.send(UiEvent::Card { url, card: card.ok().as_ref().and_then(webcard::parse) });
+            });
         }
         Cmd::Job { id, action } => {
             let payload = serde_json::json!({ "id": id });

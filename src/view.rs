@@ -40,6 +40,7 @@ mod extras;
 mod folder;
 mod host;
 mod library;
+mod linked;
 mod moving;
 mod panels;
 mod shelf;
@@ -80,6 +81,8 @@ enum Dialog {
     /// Kunci dan judulnya; `skipped` percakapan yang tidak bisa dihapus.
     DeleteMany { topics: Vec<(String, SharedString)>, skipped: usize },
     DeleteJob { id: String, name: SharedString },
+    /// Memberi orang ini akses ke nanobot.
+    Pair { code: String, who: SharedString, channel: SharedString },
     EditJob(extras::JobForm),
     /// `off` mematikan, selain itu memulai ulang.
     Host { off: bool },
@@ -91,7 +94,15 @@ enum Dialog {
 pub struct Shell {
     /// Terisi kalau ini panel kedua, bukan jendela utamanya.
     owner: Option<WeakEntity<Shell>>,
-    split: Option<Entity<Shell>>,
+    /// Panel di samping panel utama, dari kiri ke kanan.
+    panes: Vec<Entity<Shell>>,
+    /// Bagian lebar jendela untuk satu panel.
+    share: f32,
+    cards: HashMap<String, Option<linked::Web>>,
+    /// Alamat di tiap jawaban, dengan panjang teks saat dihitung.
+    linked: HashMap<usize, (usize, Vec<String>)>,
+    /// Alamat berkas dan gambar latarnya.
+    backdrop: Option<(String, Arc<Image>)>,
     hid_sidebar: bool,
     /// Kelompok panel yang dibuat di WebUI, berisi kunci topik.
     groups: Vec<Vec<String>>,
@@ -196,7 +207,9 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(None, window, cx)
+        let mut shell = Self::build(None, window, cx);
+        shell.load_backdrop(cx);
+        shell
     }
 
     fn build(owner: Option<WeakEntity<Shell>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -279,7 +292,11 @@ impl Shell {
         ];
         Self {
             owner,
-            split: None,
+            panes: Vec::new(),
+            share: 1.,
+            cards: HashMap::new(),
+            linked: HashMap::new(),
+            backdrop: None,
             hid_sidebar: false,
             groups: Vec::new(),
             project_names: HashMap::new(),
@@ -611,6 +628,9 @@ impl Shell {
             UiEvent::Memory(result) => self.on_memory(result),
             UiEvent::Skills(result) => self.on_skills(result),
             UiEvent::Usage(result) => self.on_usage(result),
+            UiEvent::Linked(result) => self.on_linked(result),
+            UiEvent::LinkAct(result) => self.on_link_act(result),
+            UiEvent::Card { url, card } => self.on_card(url, card, cx),
             UiEvent::SkillText { name, result } => self.on_skill_text(&name, result, cx),
             UiEvent::JobResult { id, at, result } => self.on_job_result(id, at, result, cx),
             UiEvent::Tasks { chat_id, tasks } => {
@@ -629,9 +649,10 @@ impl Shell {
 
     /// Panel kedua tidak boleh terus menampilkan topik yang sudah dihapus.
     fn close_deleted(&mut self, keys: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.split.as_ref().and_then(|p| p.read(cx).current.clone());
-        if shown.is_some_and(|chat| keys.contains(&crate::history::session_key(&chat))) {
-            self.close_split(window, cx);
+        let gone = |pane: &&Entity<Shell>| pane.read(cx).current.as_ref().is_some_and(|chat| keys.contains(&crate::history::session_key(chat)));
+        let ids: Vec<_> = self.panes.iter().filter(gone).map(|p| p.entity_id()).collect();
+        for id in ids {
+            self.close_pane(id, window, cx);
         }
     }
 
@@ -1326,6 +1347,7 @@ impl Shell {
                 return;
             }
             Some(Dialog::DeleteJob { id, .. }) => self.cmd(Cmd::Job { id: id.clone(), action: "delete" }),
+            Some(Dialog::Pair { code, .. }) => self.act_link("settings.pairing.approve", &code.clone(), cx),
             None => return,
         }
         self.close_dialog(window, cx);
@@ -1369,9 +1391,10 @@ impl Shell {
         } else {
             let menu = menu.item(item(tr!("Buka di samping", "Open beside").into(), |this, s, window, cx| this.open_beside(Some(s.chat_id.clone()), window, cx)));
             let menu = match partner {
-                Some(title) => menu.item(item(trf!("Buka bersama \"{title}\"", "Open together with \"{title}\"").into(), |this, s, window, cx| {
-                    if let Some(other) = this.partner(&s.key).map(|p| p.chat_id.clone()) {
-                        this.open(s.chat_id.clone(), window, cx);
+                Some(title) => menu.item(item(trf!("Buka bersama {title}", "Open together with {title}").into(), |this, s, window, cx| {
+                    let others: Vec<_> = this.partners(&s.key).iter().map(|p| p.chat_id.clone()).collect();
+                    this.open(s.chat_id.clone(), window, cx);
+                    for other in others {
                         this.open_beside(Some(other), window, cx);
                     }
                 })),
@@ -1412,7 +1435,7 @@ impl Shell {
 
     /// Topik ini sedang terbuka di panel kedua.
     fn beside(&self, chat_id: &str, cx: &App) -> bool {
-        self.split.as_ref().is_some_and(|p| p.read(cx).current.as_deref() == Some(chat_id))
+        self.panes.iter().any(|p| p.read(cx).current.as_deref() == Some(chat_id))
     }
 
     /// Topik yang dibuka sudah dibaca, tetapi tetap di tempatnya sampai
@@ -1579,7 +1602,7 @@ impl Shell {
                             }))
                             .context_menu({
                                 let session = session.clone();
-                                let partner = self.partner(&session.key).map(|p| one_line(&p.title));
+                                let partner = self.partner_label(&session.key);
                                 move |menu, _, _| Self::topic_menu(menu, shell.clone(), &session, pinned, partner.clone())
                             }),
                     )
@@ -1692,6 +1715,7 @@ impl Shell {
 
     fn render_block(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.want_thumbs(index);
+        let cards = self.render_cards(index, cx);
         let Some(block) = self.transcript.blocks.get(index) else { return div().into_any_element() };
         let theme = cx.theme();
         let size = look::text(cx);
@@ -1784,6 +1808,7 @@ impl Shell {
                                 Clipboard::new("copy-code").tooltip(tr!("Salin kode", "Copy code")).value(code.code())
                             }),
                     )
+                    .children(cards)
                     .when(!streaming, |d| {
                         d.child(
                             div()
@@ -1853,6 +1878,7 @@ impl Shell {
     /// Lepas gambar topik sebelumnya, termasuk hasil dekodenya di GPUI.
     fn drop_thumbs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::diagram::clear(window, cx);
+        self.drop_cards(cx);
         for (_, image) in self.thumbs.drain() {
             if let Some(image) = image {
                 image.remove_asset(cx);
@@ -2705,6 +2731,12 @@ impl Shell {
                     d.child(div().mt_3().text_color(theme.muted_foreground).child(trf!("{skipped} percakapan dari aplikasi chat tidak ikut, karena hanya bisa diarsipkan.", "Chat app conversations left out, because they can only be archived: {skipped}."
                     )))
                 }),
+            Dialog::Pair { who, channel, .. } => div().child(head(tr!("Izinkan orang ini?", "Allow this person?").into())).child(
+                div().mt_2().line_height(relative(1.5)).text_color(theme.muted_foreground).child(trf!(
+                    "{who} dari {channel} akan bisa mengirim perintah ke nanobot-mu. Izinkan hanya kalau kamu mengenalnya.",
+                    "{who} from {channel} will be able to send commands to your nanobot. Only allow people you know."
+                )),
+            ),
             Dialog::DeleteJob { name, .. } => div().child(head(tr!("Hapus jadwal ini?", "Delete this schedule?").into())).child(
                 div()
                     .mt_2()
@@ -2737,6 +2769,7 @@ impl Shell {
                 Button::new("dialog-ok").primary().label(if form.saving { tr!("Menyimpan", "Saving") } else { tr!("Simpan", "Save") }).disabled(form.saving)
             }
             Dialog::DeleteMany { topics, .. } => Button::new("dialog-ok").danger().label(trf!("Hapus {} topik", "Delete selected ({})", topics.len())),
+            Dialog::Pair { .. } => Button::new("dialog-ok").primary().label(tr!("Izinkan", "Allow")),
             Dialog::DeleteJob { .. } => Button::new("dialog-ok").danger().label(tr!("Hapus jadwal", "Delete schedule")),
             Dialog::RenameProject { .. } => Button::new("dialog-ok").primary().label(tr!("Simpan", "Save")),
             Dialog::Questions { .. } => Button::new("dialog-ok").primary().label(tr!("Ke yang teratas", "Go to the first")),
@@ -2890,7 +2923,10 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
         let pane = self.owner.is_some();
-        let floating = window.viewport_size().width < px(1080.) || pane || self.split.is_some();
+        let shown = self.shown_panes(window);
+        let hidden = self.panes.len() - shown;
+        let ratio = if hidden > 0 { 1. / (shown as f32 + 1.) } else { self.ratio };
+        let floating = window.viewport_size().width < px(1080.) || pane || !self.panes.is_empty();
         let title = match self.session().filter(|_| !self.on_page()) {
             Some(session) => one_line(&session.title),
             None if self.is_temporary() && !self.on_page() => tr!("Obrolan sementara", "Temporary chat").into(),
@@ -2905,6 +2941,7 @@ impl Render for Shell {
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(px(14.))
+            .when(!pane, |d| d.children(self.render_backdrop(cx)))
             .on_action(cx.listener(Self::new_topic))
             .on_action(cx.listener(Self::open_search))
             // Daftar topik hanya ada di jendela utama.
@@ -2952,7 +2989,7 @@ impl Render for Shell {
                                 .child(div().min_w_0().truncate().text_color(theme.muted_foreground).child(title))
                                 .children(self.session().filter(|_| !self.on_page()).cloned().map(|session| {
                                     let (shell, pinned) = (cx.entity().downgrade(), self.pinned.contains(&session.key));
-                                    let partner = self.partner(&session.key).map(|p| one_line(&p.title));
+                                    let partner = self.partner_label(&session.key);
                                     Button::new("topic-menu")
                                         .ghost()
                                         .small()
@@ -2969,19 +3006,10 @@ impl Render for Shell {
                                         .ghost()
                                         .small()
                                         .icon(Icon::from(IconName::Columns2))
-                                        .tooltip(if self.split.is_some() { tr!("Tutup panel kedua", "Close second panel") } else { tr!("Buka panel kedua", "Open second panel") })
-                                        .accessibility_label(tr!("Panel kedua", "Second panel"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let queued = this.split.as_ref().is_some_and(|p| p.read(cx).queues.values().any(|q| !q.items.is_empty()));
-                                            if queued {
-                                                this.error = Some(tr!("Masih ada pesan di antrean panel kedua. Kirim atau buang dulu sebelum menutupnya.", "The second panel still has queued messages. Send or discard them before closing it.").into());
-                                                cx.notify();
-                                            } else if this.split.is_some() {
-                                                this.close_split(window, cx);
-                                            } else {
-                                                this.open_beside(None, window, cx);
-                                            }
-                                        })),
+                                        .disabled(!self.fits_pane(window))
+                                        .tooltip(if self.fits_pane(window) { tr!("Tambah panel di samping", "Add a panel beside") } else if hidden > 0 { tr!("Lebarkan jendela untuk menampilkan panel lainnya", "Widen the window to show the other panels") } else { tr!("Lebarkan jendela untuk menambah panel", "Widen the window to add a panel") })
+                                        .accessibility_label(tr!("Tambah panel", "Add panel"))
+                                        .on_click(cx.listener(|this, _, window, cx| this.open_beside(None, window, cx))),
                                 ),
                         ),
                     ))
@@ -2994,8 +3022,9 @@ impl Render for Shell {
                             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SplitDrag>, _, cx| {
                                 let at = (event.event.position.x - event.bounds.left()) / event.bounds.size.width.max(px(1.));
                                 // Di bawah 440 px kotak pesannya tidak muat.
-                                let least = (px(440.) / event.bounds.size.width.max(px(1.))).clamp(0.25, 0.5);
-                                this.ratio = at.clamp(least, 1. - least);
+                                let rest = this.panes.len() as f32;
+                                let least = (px(linked::PANE) / event.bounds.size.width.max(px(1.))).min(1. / (rest + 1.));
+                                this.ratio = at.clamp(least, 1. - least * rest);
                                 cx.notify();
                             }))
                             .child(
@@ -3018,16 +3047,17 @@ impl Render for Shell {
                             .when(self.tasks.open && self.aside.is_none() && !self.on_page() && !self.tasks.list.is_empty(), |d| {
                                 d.child(self.render_tasks(floating, cx))
                             })
-                            .children(self.split.clone().map(|pane| {
+                            .children(self.panes.clone().into_iter().take(shown).enumerate().map(|(i, pane)| {
                                 div()
                                     .relative()
                                     .flex_none()
-                                    .w(relative(1. - self.ratio))
+                                    .w(relative((1. - ratio) / shown as f32))
                                     .h_full()
                                     .border_l_1()
                                     .border_color(theme.border)
                                     .child(pane)
-                                    .child(
+                                    // Panel lain berbagi rata, jadi hanya garis pertama yang digeser.
+                                    .when(i == 0, |d| d.child(
                                         div()
                                             .id("split-handle")
                                             .absolute()
@@ -3039,14 +3069,14 @@ impl Render for Shell {
                                             .cursor_col_resize()
                                             .hover(|d| d.bg(theme.primary.opacity(0.35)))
                                             .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| Empty))
-                                            // Klik dua kali mengembalikan ke tengah.
+                                            // Klik dua kali membagi rata lagi.
                                             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                                                 if event.click_count() > 1 {
-                                                    this.ratio = 0.5;
+                                                    this.ratio = this.share;
                                                     cx.notify();
                                                 }
                                             })),
-                                    )
+                                    ))
                             })),
                     ),
             )

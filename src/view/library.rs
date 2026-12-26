@@ -9,6 +9,7 @@ pub(super) enum Room {
     Memory,
     Skills,
     Usage,
+    Linked,
 }
 
 pub(super) struct Library {
@@ -18,6 +19,10 @@ pub(super) struct Library {
     docs: Option<Result<Vec<Doc>, String>>,
     skills: Option<Result<Vec<Skill>, String>>,
     usage: Option<Result<Usage, String>>,
+    pub linked: Option<Result<crate::linked::Linked, String>>,
+    /// Layanan yang sedang dicek, dan hasil tindakan terakhir.
+    pub busy: Option<String>,
+    pub note: Option<(bool, SharedString)>,
     reading: Option<Reading>,
     hover: Option<usize>,
     day: Option<usize>,
@@ -55,18 +60,19 @@ impl Shell {
                 cx.notify();
             }
         });
-        self.library = Some(Library { room, filter, _sub, docs: None, skills: None, usage: None, reading: None, hover: None, day: None, table: false });
+        self.library = Some(Library { room, filter, _sub, docs: None, skills: None, usage: None, linked: None, busy: None, note: None, reading: None, hover: None, day: None, table: false });
         self.load_library();
         cx.notify();
     }
 
-    fn load_library(&mut self) {
+    pub(super) fn load_library(&mut self) {
         match self.library.as_ref().map(|l| l.room) {
             // Berkasnya ada di komputer server, yang tidak bisa dibaca dari sini.
             Some(Room::Memory) if crate::remote::active().is_some() => {}
             Some(Room::Memory) => self.cmd(Cmd::Memory),
             Some(Room::Skills) => self.cmd(Cmd::Skills),
             Some(Room::Usage) => self.cmd(Cmd::Usage),
+            Some(Room::Linked) => self.cmd(Cmd::Linked),
             None => {}
         }
     }
@@ -86,6 +92,12 @@ impl Shell {
     pub(super) fn on_usage(&mut self, result: Result<Usage, String>) {
         if let Some(library) = &mut self.library {
             library.usage = Some(result);
+        }
+    }
+
+    pub(super) fn on_linked(&mut self, result: Result<crate::linked::Linked, String>) {
+        if let Some(library) = &mut self.library {
+            library.linked = Some(result);
         }
     }
 
@@ -145,23 +157,24 @@ impl Shell {
             (None, Room::Memory) => ("memory".into(), column.pt_4().child(self.render_memory(library, cx))),
             (None, Room::Skills) => ("skills".into(), column.pt_4().child(self.render_skills(library, cx))),
             (None, Room::Usage) => ("usage".into(), column.pt_4().child(self.render_usage(library, cx))),
+            (None, Room::Linked) => ("linked".into(), column.pt_4().child(self.render_linked(library, cx))),
         };
         div().id(id).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().items_center().child(column).into_any_element()
     }
 
-    fn page_title(&self, text: &'static str) -> Div {
+    pub(super) fn page_title(&self, text: &'static str) -> Div {
         div().flex_1().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(text)
     }
 
     /// Selagi memuat, atau pesan gagal dengan tombol coba lagi.
-    fn waiting_or(&self, error: Option<&String>, loading: &'static str, cx: &Context<Self>) -> Div {
+    pub(super) fn waiting_or(&self, error: Option<&String>, loading: &'static str, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         match error {
             None => div().pt_6().text_color(theme.muted_foreground).child(loading),
             Some(message) => div().pt_6().flex().flex_col().items_start().gap_3().child(div().text_color(theme.danger).child(message.clone())).child(
                 Button::new("library-retry").small().label(tr!("Muat ulang", "Reload")).on_click(cx.listener(|this, _, _, cx| {
                     if let Some(library) = &mut this.library {
-                        (library.docs, library.skills, library.usage) = (None, None, None);
+                        (library.docs, library.skills, library.usage, library.linked) = (None, None, None, None);
                     }
                     this.load_library();
                     cx.notify();
