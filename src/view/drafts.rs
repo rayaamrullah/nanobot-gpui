@@ -62,7 +62,11 @@ impl Shell {
             let key = self.current.clone().unwrap_or_default();
             cx.default_global::<Drafts>().keep(&key, kept);
         }
-        self.opening = false;
+        if std::mem::take(&mut self.opening) && self.is_temporary() {
+            self.cmd(Cmd::Abandon(self.ticket));
+        }
+        // Topik baru yang masih dibuat tidak lagi milik layar ini.
+        self.ticket += 1;
         window.refresh();
     }
 

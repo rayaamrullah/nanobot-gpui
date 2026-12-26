@@ -45,6 +45,20 @@ pub struct Draft {
     pub options: Option<Value>,
 }
 
+/// Satu permintaan topik baru. Layar bisa sudah pindah saat topiknya jadi.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Ticket {
+    pub id: u64,
+    pub temporary: bool,
+}
+
+/// Tujuan pesan yang gagal dikirim.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Chat(String),
+    New(Ticket),
+}
+
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Open(String),
@@ -57,7 +71,9 @@ pub enum Cmd {
     OpenFile(Media),
     Send { chat_id: String, draft: Draft },
     /// Topik baru dibuat di gateway hanya saat pesan pertamanya dikirim.
-    SendNew { draft: Draft, scope: Option<WorkspaceScope>, temporary: bool },
+    SendNew { draft: Draft, scope: Option<WorkspaceScope>, ticket: Ticket },
+    /// Obrolan sementara ditinggalkan sebelum jadi; pesannya tidak perlu dikirim.
+    Abandon(u64),
     /// Buang obrolan sementara.
     Discard(String),
     /// `action`: continue atau dismiss.
@@ -148,7 +164,7 @@ pub enum UiEvent {
     Connected,
     Disconnected(String),
     Sessions { list: Vec<SessionSummary>, archived: Vec<SessionSummary>, pinned: Vec<String>, groups: Vec<Vec<String>>, projects: HashMap<String, String> },
-    Opened { chat_id: String, temporary: bool },
+    Opened { chat_id: String, ticket: Ticket },
     History { chat_id: String, page: Page },
     /// `before` kursor yang diminta; `None` berarti gagal dimuat.
     Older { chat_id: String, before: String, page: Option<Page> },
@@ -162,7 +178,7 @@ pub enum UiEvent {
     HistoryFailed { chat_id: String, message: String },
     Inbound(InboundEvent),
     /// Pesan tidak jadi terkirim; isinya dikembalikan ke kotak.
-    SendFailed { chat_id: Option<String>, draft: Draft, message: String },
+    SendFailed { to: Target, draft: Draft, message: String },
     JobSaved { id: String, result: Result<(), String> },
     TaskThread { task_id: String, result: Result<Page, String> },
     /// Suntingan ditolak; percakapan tidak berubah.
@@ -587,7 +603,7 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
     tokio::join!(api.sessions(ui), api.models(ui), api.projects(ui), api.jobs(ui));
     api.menus(ui);
 
-    let mut pending = Waiting::default();
+    let mut pending = Waiting::new(ui.clone());
     let mut turn = 0u64;
     // Daftar topik berubah; dimuat ulang sekali setelah rentetan event reda.
     let mut stale: Option<tokio::time::Instant> = None;
@@ -606,14 +622,21 @@ async fn session(cmds: &mut UnboundedReceiver<Cmd>, ui: &UnboundedSender<UiEvent
                 }
                 // Topik baru ditolak: pesannya dikembalikan, bukan menunggu topik lain.
                 if let InboundEvent::Error { detail, reason } = &event {
-                    if let Some((_, draft)) = pending.new.pop_front() {
+                    if let Some((_, draft, ticket)) = pending.new.pop_front() {
                         let message = crate::view::gateway_error(detail.as_deref(), reason.as_deref());
-                        let _ = ui.send(UiEvent::SendFailed { chat_id: None, draft, message });
+                        let _ = ui.send(UiEvent::SendFailed { to: Target::New(ticket), draft, message });
+                        continue;
                     }
                 }
-                if let InboundEvent::Attached { chat_id, temporary, .. } = &event {
-                    if let Some((frame, _)) = pending.claim(chat_id) {
-                        let _ = ui.send(UiEvent::Opened { chat_id: chat_id.clone(), temporary: *temporary });
+                if let InboundEvent::Attached { chat_id, .. } = &event {
+                    if let Some((frame, _, ticket)) = pending.claim(chat_id) {
+                        if pending.dropped.remove(&ticket.id) {
+                            // Pesan yang langsung disusul pembuangan membuat gateway
+                            // menyimpan topik kosong, jadi cukup dibuang.
+                            link.send(OutboundEvent::DiscardTemporaryChat { chat_id: chat_id.clone() })?;
+                            continue;
+                        }
+                        let _ = ui.send(UiEvent::Opened { chat_id: chat_id.clone(), ticket });
                         send(&link, chat_id, frame, &mut turn)?;
                         stale = Some(soon());
                     }
@@ -716,14 +739,32 @@ fn turn_id(n: u64) -> String {
 /// Pesan pertama topik baru yang menunggu gateway memberi id topiknya.
 #[derive(Default)]
 struct Waiting {
-    new: std::collections::VecDeque<(Value, Draft)>,
+    new: std::collections::VecDeque<(Value, Draft, Ticket)>,
     /// Topik lama yang diminta dibuka. Gateway membalasnya dengan tanda yang
     /// sama seperti topik baru.
     asked: std::collections::HashSet<String>,
+    /// Nomor permintaan yang sudah ditinggalkan.
+    dropped: std::collections::HashSet<u64>,
+    ui: Option<UnboundedSender<UiEvent>>,
+}
+
+/// Sambungannya berakhir: pesan yang topiknya belum jadi dikembalikan.
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let Some(ui) = &self.ui else { return };
+        for (_, draft, ticket) in self.new.drain(..) {
+            let message = tr!("Sambungan terputus sebelum topiknya dibuat. Pesannya belum terkirim.", "The connection dropped before the topic was created. The message was not sent.").into();
+            let _ = ui.send(UiEvent::SendFailed { to: Target::New(ticket), draft, message });
+        }
+    }
 }
 
 impl Waiting {
-    fn claim(&mut self, chat_id: &str) -> Option<(Value, Draft)> {
+    fn new(ui: UnboundedSender<UiEvent>) -> Self {
+        Self { new: Default::default(), asked: Default::default(), dropped: Default::default(), ui: Some(ui) }
+    }
+
+    fn claim(&mut self, chat_id: &str) -> Option<(Value, Draft, Ticket)> {
         if self.asked.contains(chat_id) {
             return None;
         }
@@ -874,17 +915,22 @@ async fn handle(
                 Err(err) => Err(err),
             };
             if let Err(err) = sent {
-                let _ = ui.send(UiEvent::SendFailed { chat_id: Some(chat_id), draft, message: format!("{err:#}") });
+                let _ = ui.send(UiEvent::SendFailed { to: Target::Chat(chat_id), draft, message: format!("{err:#}") });
             }
         }
-        Cmd::SendNew { draft, scope, temporary } => {
-            let open = if temporary { OutboundEvent::NewTemporaryChat } else { OutboundEvent::NewChat { workspace_scope: scope } };
+        Cmd::SendNew { draft, scope, ticket } => {
+            let open = if ticket.temporary { OutboundEvent::NewTemporaryChat } else { OutboundEvent::NewChat { workspace_scope: scope } };
             let sent = match prepare(api, &draft).await {
-                Ok(frame) => link.send(open).map(|_| pending.new.push_back((frame, draft.clone()))),
+                Ok(frame) => link.send(open).map(|_| pending.new.push_back((frame, draft.clone(), ticket))),
                 Err(err) => Err(err),
             };
             if let Err(err) = sent {
-                let _ = ui.send(UiEvent::SendFailed { chat_id: None, draft, message: format!("{err:#}") });
+                let _ = ui.send(UiEvent::SendFailed { to: Target::New(ticket), draft, message: format!("{err:#}") });
+            }
+        }
+        Cmd::Abandon(ticket) => {
+            if pending.new.iter().any(|(_, _, t)| t.id == ticket) {
+                pending.dropped.insert(ticket);
             }
         }
         Cmd::Stop(chat_id) => {
@@ -1260,11 +1306,22 @@ mod tests {
         let draft = |text: &str| Draft { text: text.into(), refs: Default::default(), files: vec![], quotes: vec![], shell: false, options: None };
         let mut waiting = Waiting::default();
         waiting.asked.insert("lama".into());
-        waiting.new.push_back((Value::Null, draft("satu")));
-        waiting.new.push_back((Value::Null, draft("dua")));
+        waiting.new.push_back((Value::Null, draft("satu"), Ticket::default()));
+        waiting.new.push_back((Value::Null, draft("dua"), Ticket::default()));
         assert!(waiting.claim("lama").is_none());
         assert_eq!(waiting.claim("baru-1").unwrap().1.text, "satu");
         assert_eq!(waiting.claim("baru-2").unwrap().1.text, "dua");
+    }
+
+    #[test]
+    fn an_unopened_topics_message_comes_back_when_the_link_ends() {
+        let (ui, mut events) = unbounded_channel();
+        let mut waiting = Waiting::new(ui);
+        let draft = Draft { text: "satu".into(), refs: Default::default(), files: vec![], quotes: vec![], shell: false, options: None };
+        waiting.new.push_back((Value::Null, draft, Ticket { id: 7, temporary: false }));
+        drop(waiting);
+        let Ok(UiEvent::SendFailed { to: Target::New(ticket), draft, .. }) = events.try_recv() else { panic!() };
+        assert_eq!((ticket.id, draft.text.as_str()), (7, "satu"));
     }
 
     #[test]

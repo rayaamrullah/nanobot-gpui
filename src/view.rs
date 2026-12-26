@@ -29,7 +29,7 @@ use crate::session_ops::OwnedJob;
 use crate::menus::{self, MenuData, MenuItem, MenuKind};
 use crate::protocol::{Goal, InboundEvent, Media, Recovery, WorkspaceScope};
 use crate::transcript::{Block, Change, Step, StepState, Steps, Transcript};
-use crate::worker::{self, Cmd, Draft, Models, UiEvent};
+use crate::worker::{Target, Ticket, self, Cmd, Draft, Models, UiEvent};
 use crate::workspace::Choice;
 use crate::{FocusComposer, NewTopic, NextQuestion, PrevQuestion, SearchTopics, ToggleSidebar};
 
@@ -132,6 +132,8 @@ pub struct Shell {
     chosen: Option<Vec<String>>,
     /// Topik baru sudah dikirim tetapi gateway belum memberi nomor.
     opening: bool,
+    /// Nomor permintaan topik baru milik layar ini.
+    ticket: u64,
     loading: bool,
     load_error: Option<String>,
     /// Kursor pesan yang lebih lama, dan apakah sedang dimuat.
@@ -310,6 +312,7 @@ impl Shell {
             sidebar: true,
             current: None,
             opening: false,
+            ticket: 0,
             loading: false,
             load_error: None,
             older: None,
@@ -423,15 +426,15 @@ impl Shell {
                 self.rebuild_rows(cx);
             }
             // Topiknya sudah ditinggalkan sebelum sempat dibuat; biarkan jalan di belakang.
-            UiEvent::Opened { chat_id, temporary } if !self.opening => {
-                if temporary {
+            UiEvent::Opened { chat_id, ticket } if ticket.id != self.ticket => {
+                if ticket.temporary {
                     self.cmd(Cmd::Discard(chat_id));
                 } else {
                     self.awaiting.insert(chat_id);
                 }
             }
-            UiEvent::Opened { chat_id, temporary } => {
-                self.temporary = if temporary { Temporary::Live } else { Temporary::Off };
+            UiEvent::Opened { chat_id, ticket } => {
+                self.temporary = if ticket.temporary { Temporary::Live } else { Temporary::Off };
                 self.awaiting.insert(chat_id.clone());
                 self.current = Some(chat_id);
                 self.opening = false;
@@ -568,10 +571,24 @@ impl Shell {
                     self.draft_scope = WorkspaceScope { project_path: path, access_mode: access, project_name: String::new() };
                 }
             }
-            UiEvent::SendFailed { chat_id, draft, message } => {
+            // Obrolan sementara yang sudah ditinggalkan tidak meninggalkan apa pun.
+            UiEvent::SendFailed { to: Target::New(ticket), .. } if ticket.temporary && ticket.id != self.ticket => {}
+            UiEvent::SendFailed { to, draft, message } => {
                 self.error = Some(message);
-                self.opening = false;
-                let here = self.current == chat_id;
+                let (chat_id, here) = match to {
+                    Target::Chat(chat) => {
+                        let here = self.current.as_ref() == Some(&chat);
+                        (Some(chat), here)
+                    }
+                    Target::New(ticket) => {
+                        let ours = ticket.id == self.ticket;
+                        if ours {
+                            self.opening = false;
+                        }
+                        // Halaman topik baru yang sedang kosong boleh menerimanya langsung.
+                        (None, ours || (self.current.is_none() && !self.opening && !self.is_temporary()))
+                    }
+                };
                 if here {
                     self.working = false;
                     if matches!(self.transcript.blocks.last(), Some(Block::User { text, .. }) if *text == draft.text) {
@@ -1035,7 +1052,9 @@ impl Shell {
             None => {
                 self.opening = true;
                 let scope = self.draft_changed.then(|| self.draft_scope.clone());
-                self.cmd(Cmd::SendNew { draft, scope, temporary: self.is_temporary() });
+                self.ticket += 1;
+                let ticket = Ticket { id: self.ticket, temporary: self.is_temporary() };
+                self.cmd(Cmd::SendNew { draft, scope, ticket });
             }
         }
         if !here {
