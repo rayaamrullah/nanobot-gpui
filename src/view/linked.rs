@@ -1,4 +1,4 @@
-//! Halaman Sambungan, kartu tautan, dan gambar latar.
+//! Halaman Sambungan, kartu tautan, dan panel samping.
 
 use super::*;
 use crate::linked::{Request, Row, State};
@@ -16,7 +16,7 @@ pub(super) struct Web {
 /// Lebar terkecil satu panel; di bawah ini kotak pesannya tidak muat.
 pub(super) const PANE: f32 = 440.;
 /// Panel di samping panel utama, paling banyak.
-const PANES: usize = 3;
+pub(super) const PANES: usize = 3;
 
 /// Satu panel samping selalu tampil kalau ada.
 fn shown(width: f32, panes: usize) -> usize {
@@ -112,76 +112,6 @@ impl Shell {
                 image.remove_asset(cx);
             }
         }
-    }
-
-    // --------------------------------------------------------- gambar latar
-
-    /// Samakan gambar yang tampil dengan setelan.
-    pub(super) fn load_backdrop(&mut self, cx: &mut Context<Self>) {
-        let wanted = prefs::get(cx).backdrop;
-        if self.backdrop.as_ref().map(|(path, _)| path) == wanted.as_ref() {
-            return;
-        }
-        if let Some((_, old)) = self.backdrop.take() {
-            old.remove_asset(cx);
-        }
-        // Berkas yang hilang berarti tanpa latar.
-        self.backdrop = wanted.and_then(|path| {
-            let bytes = std::fs::read(&path).ok()?;
-            Some((path, Arc::new(Image::from_bytes(ImageFormat::Png, bytes))))
-        });
-    }
-
-    pub(super) fn choose_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.choosing, true) {
-            return;
-        }
-        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
-        cx.spawn_in(window, async move |this, cx| {
-            let picked = picked.await;
-            let path = match picked {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                _ => None,
-            };
-            let saved = match path {
-                Some(path) => Some(cx.background_spawn(async move { prefs::keep_backdrop(&path) }).await),
-                None => None,
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.choosing = false;
-                match saved {
-                    Some(Ok(path)) => this.set_backdrop(Some(path), window, cx),
-                    Some(Err(err)) => this.error = Some(trf!("Gambar latar tidak bisa dipakai: {err:#}", "That image cannot be used as a background: {err:#}")),
-                    None => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn set_backdrop(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let old = prefs::get(cx).backdrop;
-        self.set_prefs(|p| p.backdrop = path, window, cx);
-        self.load_backdrop(cx);
-        // Salinannya milik aplikasi ini, jadi yang lama dibuang.
-        if let Some(old) = old.filter(|o| prefs::get(cx).backdrop.as_ref() != Some(o)) {
-            prefs::forget_backdrop(&old);
-        }
-        cx.notify();
-    }
-
-    /// Gambar, lalu selapis warna latar supaya teksnya tetap terbaca.
-    pub(super) fn render_backdrop(&self, cx: &App) -> Option<Div> {
-        let (_, image) = self.backdrop.as_ref()?;
-        let veil = if prefs::get(cx).backdrop_clear { 0.86 } else { 0.93 };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
-                .child(div().absolute().inset_0().bg(cx.theme().background.opacity(veil))),
-        )
     }
 
     // ---------------------------------------------------------------- panel

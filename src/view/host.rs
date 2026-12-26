@@ -318,11 +318,39 @@ impl Shell {
 
     /// Buka topik di panel kedua, atau panel kosong untuk topik baru.
     pub(super) fn open_beside(&mut self, chat_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if chat_id.as_ref().is_some_and(|chat| self.beside(chat, cx)) {
+        let seen = self.shown_panes(window);
+        if let Some(chat) = chat_id.as_ref().filter(|chat| self.beside(chat, cx)) {
+            // Panelnya mungkin sedang tersembunyi; majukan supaya terlihat.
+            let at = self.panes.iter().position(|p| p.read(cx).current.as_ref() == Some(chat));
+            if let Some(at) = at.filter(|at| *at >= seen) {
+                self.panes.swap(at, seen - 1);
+                cx.notify();
+            }
             return;
         }
-        // Kalau tidak muat lagi, panel terakhir yang berganti isi.
-        let last = self.panes.last().cloned().filter(|_| !self.fits_pane(window));
+        // Kalau tidak muat lagi, panel terakhir yang terlihat berganti isi.
+        let last = seen.checked_sub(1).and_then(|i| self.panes.get(i)).cloned().filter(|_| !self.fits_pane(window));
+        self.fill_pane(last, chat_id, window, cx);
+    }
+
+    /// Buka topik beserta teman segrupnya. Yang tidak muat menunggu tersembunyi.
+    pub(super) fn open_group(&mut self, chat_id: String, others: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(chat_id, window, cx);
+        for other in others {
+            if self.beside(&other, cx) {
+                continue;
+            }
+            if self.panes.len() < linked::PANES {
+                self.fill_pane(None, Some(other), window, cx);
+            } else {
+                self.open_beside(Some(other), window, cx);
+            }
+        }
+        // Panel terakhir bisa tersembunyi, jadi ketikan harus kembali ke sini.
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn fill_pane(&mut self, last: Option<Entity<Shell>>, chat_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let pane = match last {
             Some(pane) => pane,
             None => {

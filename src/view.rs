@@ -101,8 +101,6 @@ pub struct Shell {
     cards: HashMap<String, Option<linked::Web>>,
     /// Alamat di tiap jawaban, dengan panjang teks saat dihitung.
     linked: HashMap<usize, (usize, Vec<String>)>,
-    /// Alamat berkas dan gambar latarnya.
-    backdrop: Option<(String, Arc<Image>)>,
     hid_sidebar: bool,
     /// Kelompok panel yang dibuat di WebUI, berisi kunci topik.
     groups: Vec<Vec<String>>,
@@ -207,9 +205,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut shell = Self::build(None, window, cx);
-        shell.load_backdrop(cx);
-        shell
+        Self::build(None, window, cx)
     }
 
     fn build(owner: Option<WeakEntity<Shell>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -296,7 +292,6 @@ impl Shell {
             share: 1.,
             cards: HashMap::new(),
             linked: HashMap::new(),
-            backdrop: None,
             hid_sidebar: false,
             groups: Vec::new(),
             project_names: HashMap::new(),
@@ -1393,10 +1388,7 @@ impl Shell {
             let menu = match partner {
                 Some(title) => menu.item(item(trf!("Buka bersama {title}", "Open together with {title}").into(), |this, s, window, cx| {
                     let others: Vec<_> = this.partners(&s.key).iter().map(|p| p.chat_id.clone()).collect();
-                    this.open(s.chat_id.clone(), window, cx);
-                    for other in others {
-                        this.open_beside(Some(other), window, cx);
-                    }
+                    this.open_group(s.chat_id.clone(), others, window, cx);
                 })),
                 None => menu,
             };
@@ -2540,6 +2532,8 @@ impl Shell {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    // Di panel sempit kelompok kanan turun, supaya tombol kirim tidak terpotong.
+                                    .flex_wrap()
                                     .text_color(theme.muted_foreground)
                                     .child(clip)
                                     .map(|d| match channel {
@@ -2552,11 +2546,17 @@ impl Shell {
                                         ),
                                         None => d.child(project).child(access),
                                     })
-                                    .child(div().flex_1())
-                                    .children(context)
-                                    .child(model)
-                                    .when(self.models.voice || !matches!(self.voice, Voice::Off), |d| d.child(self.render_voice(cx)))
-                                    .child(send),
+                                    .child(
+                                        div()
+                                            .ml_auto()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .children(context)
+                                            .child(model)
+                                            .when(self.models.voice || !matches!(self.voice, Voice::Off), |d| d.child(self.render_voice(cx)))
+                                            .child(send),
+                                    ),
                             ),
                     )
                     .when(!self.menu.is_empty(), |d| d.child(self.render_menu(cx))),
@@ -2941,7 +2941,6 @@ impl Render for Shell {
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(px(14.))
-            .when(!pane, |d| d.children(self.render_backdrop(cx)))
             .on_action(cx.listener(Self::new_topic))
             .on_action(cx.listener(Self::open_search))
             // Daftar topik hanya ada di jendela utama.
@@ -3001,6 +3000,9 @@ impl Render for Shell {
                                 .child(div().flex_1())
                                 .children(self.render_jump(cx))
                                 .when(!self.on_page(), |d| d.children(self.render_task_button(cx)))
+                                .when(hidden > 0, |d| {
+                                    d.child(div().text_xs().text_color(theme.muted_foreground).child(trf!("{hidden} panel tersembunyi", "{hidden} hidden")))
+                                })
                                 .child(
                                     Button::new("split")
                                         .ghost()

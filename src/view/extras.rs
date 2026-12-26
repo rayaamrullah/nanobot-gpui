@@ -345,8 +345,7 @@ impl Shell {
                             })
                         }
                     };
-                    let (themes, sizes, languages, veils) = (item.clone(), item.clone(), item.clone(), item.clone());
-                    let (backdrop, has_backdrop, clear) = (shell.clone(), now.backdrop.is_some(), now.backdrop_clear);
+                    let (themes, sizes, languages) = (item.clone(), item.clone(), item.clone());
                     let (theme, text, english) = (now.theme, now.text, now.english);
                     let host = {
                         let shell = shell.clone();
@@ -388,17 +387,6 @@ impl Shell {
                         })
                         .item(item(tr!("Kelompokkan topik per proyek", "Group topics by project"), now.by_project, |p, _| p.by_project = !p.by_project, 0.))
                         .item(item(tr!("Langkah agent langsung terbuka", "Show agent steps expanded"), now.steps_open, |p, _| p.steps_open = !p.steps_open, 0.))
-                        .submenu(tr!("Gambar latar", "Background image"), window, cx, move |menu, _, _| {
-                            let act = |label: &str, off: bool, run: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
-                                let shell = backdrop.clone();
-                                PopupMenuItem::new(label.to_string()).disabled(off).on_click(move |_, window, cx| {
-                                    let _ = shell.update(cx, |this, cx| run(this, window, cx));
-                                })
-                            };
-                            menu.item(act(tr!("Pilih gambar", "Choose an image"), false, |this, window, cx| this.choose_backdrop(window, cx)))
-                                .item(veils(tr!("Gambar lebih jelas", "Show the image more clearly"), clear, |p, _| p.backdrop_clear = !p.backdrop_clear, 0.).disabled(!has_backdrop))
-                                .item(act(tr!("Hapus gambar latar", "Remove background"), !has_backdrop, |this, window, cx| this.set_backdrop(None, window, cx)))
-                        })
                         .item(item(tr!("Pratinjau tautan (gateway membuka situsnya)", "Link previews (the gateway opens the site)"), now.links, |p, _| p.links = !p.links, 0.))
                         .item(item(tr!("Bunyi saat jawaban selesai", "Sound when an answer is ready"), now.sound, |p, _| p.sound = !p.sound, 0.))
                         .separator()
