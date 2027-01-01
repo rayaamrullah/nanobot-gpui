@@ -8,7 +8,7 @@
 
 Written in Rust with [GPUI](https://github.com/zed-industries/zed), drawn directly through DirectX.
 
-[Bahasa Indonesia](README.id.md)
+[Download for Windows](https://github.com/rayaamrullah/nanobot-gpui/releases/latest) · [Bahasa Indonesia](README.id.md)
 
 </div>
 
@@ -46,7 +46,19 @@ Measured on one Windows 11 laptop, release build:
 
 ## Getting started
 
-You need Windows 11, [Rust](https://rustup.rs) with the MSVC toolchain, and nanobot with its gateway and WebUI enabled. There are no prebuilt binaries yet.
+You need Windows 11 and nanobot with its gateway and WebUI enabled.
+
+1. Download `nanobot-gpui.exe` from the [latest release](https://github.com/rayaamrullah/nanobot-gpui/releases/latest). There is no installer, so put it wherever you like.
+2. Start the gateway with `nanobot gateway`.
+3. Open `nanobot-gpui.exe`.
+
+The file is not code signed, so Windows SmartScreen may warn you. Choose **More info**, then **Run anyway**, or build it yourself.
+
+The address and secret are read from `~/.nanobot/config.json`, which the app never edits directly.
+
+### Build from source
+
+You need [Rust](https://rustup.rs) with the MSVC toolchain.
 
 ```powershell
 git clone https://github.com/rayaamrullah/nanobot-gpui
@@ -57,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File assets\shortcuts.ps1
 
 The last line creates "nanobot GPUI" shortcuts on the Desktop and in the Start Menu. They point to `target\release`, so keep that folder.
 
-Start the gateway with `nanobot gateway`, then open the app. The address and secret are read from `~/.nanobot/config.json`, which the app never edits directly.
+### Keyboard
 
 | Shortcut | Action |
 |---|---|

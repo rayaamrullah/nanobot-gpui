@@ -8,7 +8,7 @@
 
 Ditulis dengan Rust dan [GPUI](https://github.com/zed-industries/zed), digambar langsung lewat DirectX.
 
-[English](README.md)
+[Unduh untuk Windows](https://github.com/rayaamrullah/nanobot-gpui/releases/latest) · [English](README.md)
 
 </div>
 
@@ -46,7 +46,19 @@ Diukur di satu laptop Windows 11, build rilis:
 
 ## Mulai
 
-Yang dibutuhkan: Windows 11, [Rust](https://rustup.rs) dengan toolchain MSVC, dan nanobot yang gateway serta WebUI-nya sudah aktif. Belum ada berkas siap pakai, jadi aplikasinya dibangun sendiri.
+Yang dibutuhkan: Windows 11 dan nanobot yang gateway serta WebUI-nya sudah aktif.
+
+1. Unduh `nanobot-gpui.exe` dari [rilis terbaru](https://github.com/rayaamrullah/nanobot-gpui/releases/latest). Tidak ada installer, jadi taruh di folder mana saja.
+2. Nyalakan gateway dengan `nanobot gateway`.
+3. Buka `nanobot-gpui.exe`.
+
+Berkasnya belum ditandatangani, jadi Windows SmartScreen mungkin memberi peringatan. Pilih **More info**, lalu **Run anyway**, atau bangun sendiri.
+
+Alamat dan rahasianya dibaca dari `~/.nanobot/config.json`. Berkas itu tidak pernah diubah langsung oleh aplikasi ini.
+
+### Bangun sendiri
+
+Yang dibutuhkan: [Rust](https://rustup.rs) dengan toolchain MSVC.
 
 ```powershell
 git clone https://github.com/rayaamrullah/nanobot-gpui
@@ -57,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File assets\shortcuts.ps1
 
 Baris terakhir membuat pintasan "nanobot GPUI" di Desktop dan Start Menu. Pintasan itu mengarah ke folder `target\release`, jadi jangan hapus foldernya.
 
-Nyalakan gateway dengan `nanobot gateway`, lalu buka aplikasinya. Alamat dan rahasianya dibaca dari `~/.nanobot/config.json`. Berkas itu tidak pernah diubah langsung oleh aplikasi ini.
+### Pintasan keyboard
 
 | Pintasan | Fungsi |
 |---|---|
