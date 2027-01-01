@@ -3,6 +3,8 @@ name = "nanobot-gpui"
 version = "0.1.0"
 edition = "2021"
 description = "Klien desktop native nanobot (GPUI)"
+license = "MIT"
+repository = "https://github.com/rayaamrullah/nanobot-gpui"
 
 [dependencies]
 gpui-kit = "1.1"
