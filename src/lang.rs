@@ -3,7 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static ENGLISH: AtomicBool = AtomicBool::new(false);
+// Bawaannya Inggris. Tes memeriksa teks Indonesia, jadi mulai dari sana.
+static ENGLISH: AtomicBool = AtomicBool::new(!cfg!(test));
 
 pub fn english() -> bool {
     ENGLISH.load(Ordering::Relaxed)

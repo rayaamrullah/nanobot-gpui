@@ -1,86 +1,86 @@
 <div align="center">
 
-<img src="docs/ikon.png" width="96" alt="Ikon nanobot GPUI">
+<img src="docs/icon.png" width="96" alt="nanobot GPUI icon">
 
 # nanobot GPUI
 
-**Klien desktop [nanobot](https://github.com/HKUDS/nanobot) tanpa browser di dalamnya.**
+**A desktop client for [nanobot](https://github.com/HKUDS/nanobot) with no browser inside.**
 
-Ditulis dengan Rust dan [GPUI](https://github.com/zed-industries/zed), digambar langsung lewat DirectX.
+Written in Rust with [GPUI](https://github.com/zed-industries/zed), drawn directly through DirectX.
 
-[English](README.en.md)
+[Bahasa Indonesia](README.id.md)
 
 </div>
 
-![Jendela nanobot GPUI bertema gelap: jawaban berisi tabel dan diagram](docs/gelap.png)
+![nanobot GPUI in its dark theme, showing an answer with a table and a diagram](docs/dark.png)
 
-Aplikasi ini menyambung ke gateway nanobot yang sudah berjalan di komputermu. Sesi, model, dan agent tetap diurus gateway. Yang diganti hanya jendelanya.
+It connects to the nanobot gateway already running on your computer. The gateway still owns the sessions, models and agent. Only the window is different.
 
-## Yang bisa dilakukan
+## What it does
 
-- **Baca jawaban dengan nyaman.** Tabel, kode, dan diagram Mermaid tampil di kolom baca. Diagram digambar di komputermu, tidak dikirim ke layanan lain.
-- **Lihat kerja agent seperlunya.** Puluhan langkah dilipat jadi satu baris, misalnya "8 langkah · 23 dtk", dan bisa dibuka.
-- **Balas beberapa pesan sekaligus.** Tiap pesan yang dibalas diberi nomor, jadi kamu cukup menulis "yang kedua: setuju".
-- **Atur topik.** Cari sampai ke isi pesan, sematkan, cabangkan, arsipkan, dan buka sampai empat topik berdampingan.
-- **Antre pesan.** Pesan yang dikirim saat agent sibuk menunggu gilirannya.
-- **Kelola jadwal.** Lihat, ubah, jeda, dan jalankan automation, termasuk dalam kalender.
-- **Lampirkan berkas dan bicara.** Tempel, seret, atau rekam suara.
+- **Comfortable reading.** Tables, code and Mermaid diagrams sit in a reading column. Diagrams are rendered on your machine and sent nowhere.
+- **Agent work, folded.** Dozens of steps collapse into one line such as "8 steps · 23 s", and open when you need them.
+- **Reply to several messages at once.** Each one gets a number, so you can write "second one: agreed".
+- **Topics.** Search down to message text, pin, branch, archive, and open up to four side by side.
+- **Message queue.** Messages sent while the agent is busy wait their turn.
+- **Automations.** View, edit, pause and run them, also on a calendar.
+- **Files and voice.** Paste, drop, or record.
 
-Percakapan Signal dan Telegram juga bisa dibaca. Balasan dari aplikasi ini hanya tampil di sini, tidak terkirim ke sana.
+Signal and Telegram conversations can be read too. Replies written here stay here and are not delivered to those apps.
 
-![Membalas tiga pesan sekaligus, masing-masing bernomor](docs/balas.png)
+![Replying to three messages at once, each with its own number](docs/reply.png)
 
-Tema mengikuti Windows, atau dipilih sendiri di menu Setelan. Antarmukanya tersedia dalam bahasa Indonesia dan Inggris.
+The theme follows Windows, or you can pick one in Settings. The interface is in English by default, with Indonesian available in the same menu.
 
-![Jendela yang sama dengan tema terang](docs/terang.png)
+![The same window in the light theme](docs/light.png)
 
-## Ukuran
+## Size
 
-Diukur di satu laptop Windows 11, build rilis:
+Measured on one Windows 11 laptop, release build:
 
 | | |
 |---|---|
-| Jendela muncul | sekitar 0,4 detik |
-| RAM | 77 sampai 95 MB di pemakaian biasa |
-| Ukuran berkas | sekitar 67 MB, hampir separuhnya perender Mermaid |
+| Window appears | about 0.4 s |
+| RAM | 77 to 95 MB in normal use |
+| File size | about 67 MB, nearly half of it the Mermaid renderer |
 
-## Mulai
+## Getting started
 
-Yang dibutuhkan: Windows 11, [Rust](https://rustup.rs) dengan toolchain MSVC, dan nanobot yang gateway serta WebUI-nya sudah aktif. Belum ada berkas siap pakai, jadi aplikasinya dibangun sendiri.
+You need Windows 11, [Rust](https://rustup.rs) with the MSVC toolchain, and nanobot with its gateway and WebUI enabled. There are no prebuilt binaries yet.
 
 ```powershell
 git clone https://github.com/rayaamrullah/nanobot-gpui
 cd nanobot-gpui
 cargo build --release
-powershell -ExecutionPolicy Bypass -File assets\pintasan.ps1
+powershell -ExecutionPolicy Bypass -File assets\shortcuts.ps1
 ```
 
-Baris terakhir membuat pintasan "nanobot GPUI" di Desktop dan Start Menu. Pintasan itu mengarah ke folder `target\release`, jadi jangan hapus foldernya.
+The last line creates "nanobot GPUI" shortcuts on the Desktop and in the Start Menu. They point to `target\release`, so keep that folder.
 
-Nyalakan gateway dengan `nanobot gateway`, lalu buka aplikasinya. Alamat dan rahasianya dibaca dari `~/.nanobot/config.json`. Berkas itu tidak pernah diubah langsung oleh aplikasi ini.
+Start the gateway with `nanobot gateway`, then open the app. The address and secret are read from `~/.nanobot/config.json`, which the app never edits directly.
 
-| Pintasan | Fungsi |
+| Shortcut | Action |
 |---|---|
-| Ctrl N | Topik baru |
-| Ctrl K | Cari topik dan isi pesan |
-| Ctrl B | Tampilkan atau sembunyikan daftar topik |
-| Ctrl L | Fokus ke kotak pesan |
-| Alt ↑, Alt ↓ | Lompat ke pesanmu sebelum atau sesudahnya |
-| Enter, Shift Enter | Kirim, baris baru |
+| Ctrl N | New topic |
+| Ctrl K | Search topics and message text |
+| Ctrl B | Show or hide the topic list |
+| Ctrl L | Focus the message box |
+| Alt ↑, Alt ↓ | Jump to your previous or next message |
+| Enter, Shift Enter | Send, new line |
 
-## Batasan
+## Limits
 
-- Diuji dengan nanobot 0.5.1. Protokol WebUI nanobot bisa berubah kapan saja, dan versi lain mungkin tidak cocok.
-- Hanya dicoba di Windows 11.
-- Kunci akses, penyedia model, channel, MCP, dan pemasangan skill tetap diatur lewat WebUI.
-- Draf dan antrean pesan hilang saat aplikasi ditutup.
-- Rekaman suara diubah jadi teks oleh layanan transkripsi yang kamu pasang di nanobot.
-- Mikrofon sungguhan dan server jarak jauh lewat SSH belum teruji penuh.
+- Tested with nanobot 0.5.1. The WebUI protocol can change at any time, and other versions may not work.
+- Only tried on Windows 11.
+- Access keys, model providers, channels, MCP servers and skill installs stay in the WebUI.
+- Drafts and queued messages are lost when the app closes.
+- Voice recordings are transcribed by whichever service you configured in nanobot.
+- Real microphones and remote servers over SSH are not fully tested.
 
-## Tentang proyek ini
+## About
 
-Ini proyek pribadi dan tidak berafiliasi dengan tim nanobot. Kodenya vibe coded: ditulis oleh Claude, sedangkan arah, keputusan, dan uji pakainya dari saya. Laporan bug boleh, tetapi tidak ada janji kapan dijawab.
+A personal project, not affiliated with the nanobot team. It is vibe coded: Claude wrote the code, while the direction, decisions and daily testing are mine. Bug reports are welcome, with no promise on response time.
 
-Catatan desain ada di [DESIGN.md](DESIGN.md). Jaringan dipegang `src/worker.rs`, event diubah jadi blok di `src/transcript.rs`, dan tampilannya digambar mulai dari `src/view.rs`. Tes dijalankan dengan `cargo test`.
+Design notes are in [DESIGN.md](DESIGN.md). `src/worker.rs` handles the network, `src/transcript.rs` turns events into blocks, and drawing starts in `src/view.rs`. Code comments are in Indonesian. Run the tests with `cargo test`.
 
-Lisensi: [MIT](LICENSE).
+License: [MIT](LICENSE).

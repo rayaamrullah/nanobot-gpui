@@ -1,10 +1,10 @@
 # nanobot desktop (GPUI)
 
-**Untuk:** pengguna nanobot di Windows 11 yang RAM-nya sering penuh.
-**Tugas:** membaca jawaban nanobot dan menyuruhnya bekerja, tanpa membuka WebUI di browser.
-**Mode:** Operate, dengan jawaban panjang yang enak dibaca.
+**For:** nanobot users on Windows 11 whose RAM is often full.
+**Job:** read nanobot's answers and put it to work without opening the WebUI in a browser.
+**Mode:** Operate, with long answers that are comfortable to read.
 
-- Tanpa webview apa pun. Semua digambar GPUI lewat DirectX.
-- Klien tipis: gateway yang menyimpan sesi dan menjalankan agent.
-- Bahasa antarmuka: Indonesia dan Inggris.
-- Pengaturan yang memuat kunci akses tetap di WebUI.
+- No webview of any kind. GPUI draws everything through DirectX.
+- Thin client: the gateway stores the sessions and runs the agent.
+- Interface languages: English (default) and Indonesian.
+- Settings that hold access keys stay in the WebUI.

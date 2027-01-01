@@ -2,7 +2,7 @@
 name = "nanobot-gpui"
 version = "0.1.0"
 edition = "2021"
-description = "Klien desktop native nanobot (GPUI)"
+description = "Native desktop client for nanobot, built with Rust and GPUI"
 license = "MIT"
 repository = "https://github.com/rayaamrullah/nanobot-gpui"
 

@@ -1,9 +1,9 @@
-# Membuat pintasan "nanobot GPUI" di Desktop dan Start Menu.
-# AppUserModelID-nya sama dengan milik aplikasi, supaya jendela, pin taskbar,
-# dan notifikasi dianggap satu aplikasi oleh Windows.
+# Creates "nanobot GPUI" shortcuts on the Desktop and in the Start Menu.
+# They share the app's AppUserModelID, so Windows treats the window, taskbar
+# pin and notifications as one app.
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path (Split-Path $PSScriptRoot) 'target\release\nanobot-gpui.exe'
-if (-not (Test-Path -LiteralPath $exe)) { throw "Belum ada $exe. Jalankan cargo build --release dulu." }
+if (-not (Test-Path -LiteralPath $exe)) { throw "$exe not found. Run cargo build --release first." }
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -48,6 +48,6 @@ public static class Pintasan {
 '@
 foreach ($tempat in 'Desktop', 'Programs') {
     $berkas = Join-Path ([Environment]::GetFolderPath($tempat)) 'nanobot GPUI.lnk'
-    [Pintasan]::Buat($berkas, $exe, (Split-Path $exe), 'nanobot di desktop', 'nanobot.gpui')
-    "Dibuat: $berkas"
+    [Pintasan]::Buat($berkas, $exe, (Split-Path $exe), 'nanobot for the desktop', 'nanobot.gpui')
+    "Created: $berkas"
 }

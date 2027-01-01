@@ -328,8 +328,8 @@ impl Shell {
                             })
                         })
                         .submenu(tr!("Bahasa", "Language"), window, cx, move |menu, _, _| {
-                            menu.item(languages("Bahasa Indonesia", !english, |p, _| p.english = false, 0.))
-                                .item(languages("English", english, |p, _| p.english = true, 0.))
+                            menu.item(languages("English", english, |p, _| p.english = true, 0.))
+                                .item(languages("Bahasa Indonesia", !english, |p, _| p.english = false, 0.))
                         })
                         .item(item(tr!("Kelompokkan topik per proyek", "Group topics by project"), now.by_project, |p, _| p.by_project = !p.by_project, 0.))
                         .item(item(tr!("Langkah agent langsung terbuka", "Show agent steps expanded"), now.steps_open, |p, _| p.steps_open = !p.steps_open, 0.))

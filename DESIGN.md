@@ -1,10 +1,10 @@
-# Desain
+# Design
 
-Arah: tenang, jawaban jadi pusat. Token ada di `src/look.rs`.
+Direction: calm, with the answer at the center. Tokens live in `src/look.rs`.
 
-- **Warna:** gelapnya hangat, cokelat arang (`#1D1916`) dengan teks krem dan aksen madu (`#E0A766`). Terangnya netral bernuansa hijau tipis dengan aksen hijau pinus (`#1D6B57`). Aksen hanya untuk kirim, tautan, kursor, dan status berjalan. Tema ikut Windows; `NANOBOT_GUI_THEME=light|dark` memaksa.
-- **Huruf:** Segoe UI Variable, jatuh ke Segoe UI. Jawaban 15px dengan jarak baris 1,65; antarmuka 14px; keterangan 12px. Kode Cascadia Code atau Consolas.
-- **Ukuran:** sidebar 256px, kolom baca maksimum 744px, baris daftar 34px, radius 7px dan 12px.
-- **Aktivitas tool:** satu baris per giliran ("8 langkah · 23 dtk"), dibuka kalau perlu. Narasi antara ikut terlipat (`src/transcript.rs`).
-- **Pesan user:** gelembung kanan. Jawaban tanpa gelembung.
-- **Gerak:** hanya spinner dan pudar teks saat streaming.
+- **Color:** the dark theme is warm, charcoal brown (`#1D1916`) with cream text and a honey accent (`#E0A766`). The light theme is neutral with a faint green tint and a pine green accent (`#1D6B57`). The accent is only for send, links, the cursor and running status. The theme follows Windows; `NANOBOT_GUI_THEME=light|dark` overrides it.
+- **Type:** Segoe UI Variable, falling back to Segoe UI. Answers 15px at 1.65 line height; interface 14px; captions 12px. Code in Cascadia Code or Consolas.
+- **Sizes:** sidebar 256px, reading column up to 744px, list rows 34px, radii 7px and 12px.
+- **Tool activity:** one line per turn ("8 steps · 23 s"), opened when needed. Narration in between is folded too (`src/transcript.rs`).
+- **User messages:** bubble on the right. Answers have no bubble.
+- **Motion:** only the spinner and the text fade while streaming.

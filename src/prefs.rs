@@ -34,7 +34,7 @@ impl Global for Prefs {}
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: Look::System, text: 15., by_project: false, english: false, sound: false, steps_open: false, links: false }
+        Self { theme: Look::System, text: 15., by_project: false, english: true, sound: false, steps_open: false, links: false }
     }
 }
 
@@ -92,5 +92,11 @@ mod tests {
         assert_eq!(parse("rusak"), Prefs::default());
         assert_eq!(parse(r#"{"theme":"dark","baru":1}"#), Prefs { theme: Look::Dark, ..Prefs::default() });
         assert_eq!(parse(r#"{"text":900}"#).text, 24.);
+    }
+
+    #[test]
+    fn english_by_default_but_a_saved_choice_stays() {
+        assert!(parse("{}").english);
+        assert!(!parse(r#"{"english":false}"#).english);
     }
 }
